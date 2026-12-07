@@ -306,6 +306,11 @@ def is_certificate_error(detail: Optional[str]) -> bool:
 
 
 # --------------- HTTP Request ---------------
+def _is_proxy_failure(error: Optional[str]) -> bool:
+    """Identify proxy transport failures without labeling the target site unavailable."""
+    return bool(error) and error.startswith(("PROXY_ERROR:", "PROXY_CONFIRMATION_ERROR:"))
+
+
 def request_with_timing(url: str, timeout: int, verify_ssl: bool = True, proxies: Optional[Dict[str, str]] = None) -> Tuple[Optional[int], float, Optional[str], Optional[str]]:
     """
     Returns (status_code, response_ms, error_message, text_snippet)
@@ -584,6 +589,7 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
     errors_5xx: List[Tuple[str, int]] = []
     errors_timeout: List[str] = []
     errors_network: List[str] = []
+    errors_proxy: List[str] = []
     errors_other: List[Tuple[str, int]] = []
     errors_content: List[Tuple[str, str]] = []  # (url, content_note)
 
@@ -711,8 +717,10 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
     # Append to sheet (only errors) and collect aggregation
     for (_u, host, status, ms, err, content_error, content_note) in results:
         if status is None:
-            res = "TIMEOUT" if (err == "timeout") else "NETWORK_ERROR"
-            note = err or ""
+            proxy_failure = _is_proxy_failure(err)
+            res = "TIMEOUT" if err == "timeout" else ("PROXY_ERROR" if proxy_failure else "NETWORK_ERROR")
+            note = (f"PROXY_FAILURE: proxy transport failed; site availability is unconfirmed. {err}"
+                    if proxy_failure else (err or ""))
             if ssl_note:
                 note = (note + ("; " if note else "")) + f"SERT_INVALID: {ssl_note}"
             rows_to_append.append([
@@ -720,6 +728,8 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
             ])
             if err == "timeout":
                 errors_timeout.append(_u)
+            elif proxy_failure:
+                errors_proxy.append(_u)
             else:
                 errors_network.append(_u)
         else:
@@ -795,6 +805,7 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
         pages_404 = [u for u in errors_404]
         pages_timeout = [u for u in errors_timeout]
         pages_network = [u for u in errors_network]
+        pages_proxy = [u for u in errors_proxy]
         pages_content = [(u, note) for (u, note) in errors_content]
 
         def append_page_list(parts: List[str], page_urls: List[str], limit: int = 20):
@@ -814,11 +825,13 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
         current_404_set = set(pages_404)
         current_timeout_set = set(pages_timeout)
         current_network_set = set(pages_network)
+        current_proxy_set = set(pages_proxy)
 
         prev_active_5xx = set()
         prev_active_404 = set()
         prev_active_timeout = set()
         prev_active_network = set()
+        prev_active_proxy = set()
         prev_active_content = set()
         for k, st_old in list(state.items()):
             try:
@@ -835,6 +848,8 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
                 prev_active_timeout.add(page_k)
             elif et_k == "network":
                 prev_active_network.add(page_k)
+            elif et_k == "proxy":
+                prev_active_proxy.add(page_k)
             elif et_k == "content_error":
                 prev_active_content.add(page_k)
 
@@ -842,6 +857,7 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
         recovered_404 = sorted(list(prev_active_404 - current_404_set)) if prev_active_404 else []
         recovered_timeout = sorted(list(prev_active_timeout - current_timeout_set)) if prev_active_timeout else []
         recovered_network = sorted(list(prev_active_network - current_network_set)) if prev_active_network else []
+        recovered_proxy = sorted(list(prev_active_proxy - current_proxy_set)) if prev_active_proxy else []
         current_content_set = {u for (u, _n) in pages_content}
         recovered_content = sorted(list(prev_active_content - current_content_set)) if prev_active_content else []
 
@@ -945,6 +961,23 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
                 if key_del in state:
                     del state[key_del]
 
+        # Proxy recovery confirms the proxy path is available; it does not assert the site is healthy.
+        if recovered_proxy:
+            parts = [
+                "✅ [ALERT] Сбой прокси больше не наблюдается",
+                f"Сайт: {site} (доступность сайта проверяется отдельно)",
+                "",
+                f"Запросы ({len(recovered_proxy)}):"
+            ]
+            parts.extend(f"- {url_ok}" for url_ok in recovered_proxy)
+            parts.append("")
+            parts.append(f"Время проверки: {timestamp}")
+            send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
+            for url_ok in recovered_proxy:
+                key_del = _state_key(site, url_ok, "proxy")
+                if key_del in state:
+                    del state[key_del]
+
         # Content error recoveries
         if recovered_content:
             if len(prev_active_content) > 5 and len(recovered_content) > 5:
@@ -974,6 +1007,7 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
         triggered_404: List[Tuple[str, int, str]] = []  # (url, step, first_seen)
         triggered_timeout: List[Tuple[str, int, str]] = []  # (url, step, first_seen)
         triggered_network: List[Tuple[str, int, str]] = []  # (url, step, first_seen)
+        triggered_proxy: List[Tuple[str, int, str]] = []  # (url, step, first_seen)
         triggered_content: List[Tuple[str, str, int, str]] = []  # (url, note, step, first_seen)
 
         def update_page_error(url: str, error_type: str, code_label: Optional[str] = None):
@@ -992,6 +1026,8 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
                     triggered_timeout.append((url, step, stp.get('first_seen', timestamp)))
                 elif error_type == "network":
                     triggered_network.append((url, step, stp.get('first_seen', timestamp)))
+                elif error_type == "proxy":
+                    triggered_proxy.append((url, step, stp.get('first_seen', timestamp)))
                 elif error_type == "content_error":
                     triggered_content.append((url, code_label or "CONTENT_ERROR", step, stp.get('first_seen', timestamp)))
                 stp["last_notified_step"] = step
@@ -1006,6 +1042,8 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
             update_page_error(u, "timeout")
         for u in pages_network:
             update_page_error(u, "network")
+        for u in pages_proxy:
+            update_page_error(u, "proxy")
         for (u, note) in pages_content:
             update_page_error(u, "content_error", code_label=note)
 
@@ -1196,6 +1234,23 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
             parts.append(f"Время проверки: {timestamp}")
             send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
 
+        if triggered_proxy:
+            parts = [
+                f"❌ [ALERT] Сбой прокси: доступность сайта {site} не подтверждена",
+                "",
+                f"Запросы ({len(triggered_proxy)}):"
+            ]
+            for (url, _step, _first_seen) in triggered_proxy:
+                parts.append(f"- {url}")
+            repeat_steps = [step for (_url, step, _first_seen) in triggered_proxy if step in (4, 12, 50)]
+            if repeat_steps:
+                step = repeat_steps[0]
+                parts.append("")
+                parts.append(f"Повторный прогон ошибки: {step} (ошибка все еще актуальна)")
+            parts.append("")
+            parts.append(f"Время проверки: {timestamp}")
+            send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
+
     # Save alert state (after all updates and notifications)
     save_alert_state(cfg.get("alert_state_file", ""), state)
 
@@ -1215,6 +1270,7 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
         "5xx": len(errors_5xx),
         "timeout": len(errors_timeout),
         "network": len(errors_network),
+        "proxy": len(errors_proxy),
         "content": len(errors_content),
         "other": len(errors_other),
     }
@@ -1223,11 +1279,12 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
         + [(u, f"5xx ({code})") for u, code in errors_5xx]
         + [(u, "timeout") for u in errors_timeout]
         + [(u, "network") for u in errors_network]
+        + [(u, "proxy") for u in errors_proxy]
         + [(u, "content") for u, _note in errors_content]
         + [(u, f"HTTP {code}") for u, code in errors_other]
     )
     logger.info(
-        "RESULT site=%s checked=%d ok=%d failed=%d 404=%d 5xx=%d timeout=%d network=%d content=%d other=%d ssl=%s",
+        "RESULT site=%s checked=%d ok=%d failed=%d 404=%d 5xx=%d timeout=%d network=%d proxy=%d content=%d other=%d ssl=%s",
         site,
         len(results),
         num_ok,
@@ -1236,6 +1293,7 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
         error_counts["5xx"],
         error_counts["timeout"],
         error_counts["network"],
+        error_counts["proxy"],
         error_counts["content"],
         error_counts["other"],
         "error" if ssl_invalid_flag else "ok",
@@ -1248,6 +1306,8 @@ def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Cli
     for failed_url, error_kind in failed_urls:
         detail = error_details.get(failed_url, "")
         if detail:
+            if error_kind == "proxy":
+                detail = f"PROXY_FAILURE: site availability is unconfirmed. {detail}"
             logger.error(
                 "PAGE_ERROR site=%s type=%s url=%s detail=%s",
                 site,
@@ -1317,6 +1377,7 @@ def main():
         "5xx": 0,
         "timeout": 0,
         "network": 0,
+        "proxy": 0,
         "content": 0,
         "other": 0,
     }
@@ -1337,7 +1398,7 @@ def main():
             logger.exception("Unexpected error while processing site %s: %s", site, e)
 
     logger.info(
-        "RUN SUMMARY checked=%d ok=%d failed=%d 404=%d 5xx=%d timeout=%d network=%d content=%d other=%d ssl_sites=%d",
+        "RUN SUMMARY checked=%d ok=%d failed=%d 404=%d 5xx=%d timeout=%d network=%d proxy=%d content=%d other=%d ssl_sites=%d",
         total_pages,
         total_ok,
         max(0, total_pages - total_ok),
@@ -1345,6 +1406,7 @@ def main():
         total_error_counts["5xx"],
         total_error_counts["timeout"],
         total_error_counts["network"],
+        total_error_counts["proxy"],
         total_error_counts["content"],
         total_error_counts["other"],
         ssl_issues_sites,
