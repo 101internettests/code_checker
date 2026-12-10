@@ -41,6 +41,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 _PROXY_MISSING_ENV_LOGGED = False
+ERROR_ALERT_MENTION = "@Vlados_DudeQA_bot"
 
 
 # --------------- Env ---------------
@@ -429,6 +430,10 @@ def send_telegram_message(
     telegram_proxy_timeout_sec: Optional[float] = None,
 ):
     global _PROXY_MISSING_ENV_LOGGED
+
+    # Mention the QA owner only for error alerts, not for recovery or success messages.
+    if ("❌" in text or "[CRITICAL]" in text) and ERROR_ALERT_MENTION not in text:
+        text = f"{ERROR_ALERT_MENTION}\n{text}"
 
     use_proxy = _env_bool("USE_TELEGRAM_PROXY", False) if use_telegram_proxy is None else bool(use_telegram_proxy)
     if telegram_proxy_timeout_sec is None:
