@@ -18,12 +18,11 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
-import gspread
 import pandas as pd
 import requests
 import tldextract
 from dotenv import load_dotenv
-from google.oauth2.service_account import Credentials
+
 
 from landing_policy import Hop, ResponseFacts, Verdict, evaluate, parse_rules, public_url
 
@@ -56,8 +55,6 @@ def load_config() -> dict:
         "build": os.getenv("BUILD_NUMBER", "local"),
         "build_url": os.getenv("BUILD_URL", ""),
         "environment": os.getenv("MONITOR_ENV", "unspecified"),
-        "spreadsheet_id": os.getenv("SPREADSHEET_ID", ""),
-        "gsa_json": os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", ""),
         "bot_token": os.getenv("BOT_TOKEN", ""),
         "chat_id": os.getenv("CHAT_ID", ""),
         "use_telegram_proxy": os.getenv("USE_TELEGRAM_PROXY", "false").lower() in {"1", "true", "yes"},
@@ -67,8 +64,6 @@ def load_config() -> dict:
         "telegram_proxy_timeout_sec": os.getenv("TELEGRAM_PROXY_TIMEOUT_SEC", "15").strip(),
         "alerts_enabled": os.getenv("ALERTS_ENABLED", "true").lower() in {"1", "true", "yes"},
         "timezone": os.getenv("TZ", DEFAULT_TZ),
-        # daily: один лист на дату; per_run: новый лист на каждый запуск (по умолчанию)
-        "sheet_mode": os.getenv("SHEET_MODE", "per_run").strip().lower(),
         # отправлять ли сообщение об успешной проверке
         "success_alerts_enabled": os.getenv("SUCCESS_ALERTS_ENABLED", "true").lower() in {"1", "true", "yes"},
         # путь до stats.json (если задан, пишем сводку)
@@ -136,14 +131,6 @@ def load_config() -> dict:
         content_list = []
     config["content_error_substrings"] = content_list
 
-    missing = []
-    for key in ["urls_file", "spreadsheet_id", "gsa_json"]:
-        if not config[key]:
-            missing.append(key)
-    if missing:
-        logger.warning("Missing required envs for Google Sheets or URL list: %s", ", ".join(missing))
-
-    # Helpful log to verify which chat id is used in CI
     try:
         config["telegram_proxy_timeout_sec"] = float(config.get("telegram_proxy_timeout_sec", "15"))
     except Exception:
@@ -151,10 +138,9 @@ def load_config() -> dict:
 
     try:
         logger.info(
-            "Config: ALERTS_ENABLED=%s SUCCESS_ALERTS_ENABLED=%s SHEET_MODE=%s USE_TELEGRAM_PROXY=%s PROXY_FALLBACK_ENABLED=%s PROXY_BYPASS_DOMAINS=%s",
+            "Config: ALERTS_ENABLED=%s SUCCESS_ALERTS_ENABLED=%s USE_TELEGRAM_PROXY=%s PROXY_FALLBACK_ENABLED=%s PROXY_BYPASS_DOMAINS=%s",
             config["alerts_enabled"],
             config.get("success_alerts_enabled", True),
-            config.get("sheet_mode"),
             config.get("use_telegram_proxy", False),
             config.get("proxy_fallback_enabled", False),
             ",".join(config.get("proxy_bypass_domains", [])) or "-",
@@ -171,15 +157,9 @@ def now_local_str(tz_name: str) -> str:
     return dt.strftime("%d.%m.%Y %H:%M")
 
 
-def sheet_name_for_today(tz_name: str) -> str:
+def stats_day(tz_name: str) -> str:
     dt = datetime.now(ZoneInfo(tz_name))
     return dt.strftime("%Y-%m-%d")
-
-
-def sheet_name_for_run(tz_name: str) -> str:
-    dt = datetime.now(ZoneInfo(tz_name))
-    # Use date + time with seconds to ensure uniqueness per run; avoid ':' in sheet title
-    return dt.strftime("%Y-%m-%d_%H-%M-%S")
 
 
 def format_duration(seconds: float) -> str:
@@ -328,61 +308,6 @@ def request_with_timing(url, timeout, verify_ssl=True, proxies=None) -> Response
                     for r in response.history)
     return ResponseFacts(url, response.url, response.status_code, elapsed, error,
                          response.text[:8192], history, verify_ssl)
-
-
-# --------------- Google Sheets ---------------
-def get_gspread_client(gsa_json_path: str) -> gspread.Client:
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive"
-    ]
-    creds = Credentials.from_service_account_file(gsa_json_path, scopes=scopes)
-    return gspread.authorize(creds)
-
-
-def ensure_worksheet(gc: gspread.Client, spreadsheet_id: str, title: str) -> gspread.Worksheet:
-    sh = gc.open_by_key(spreadsheet_id)
-    try:
-        ws = sh.worksheet(title)
-        # Ensure header has response_time column in the desired position
-        try:
-            desired_header = [
-                "timestamp",
-                "site",
-                "http_full",
-                "http_status",
-                "response_ms",
-                "response_time",
-                "result",
-                "notes"
-            ]
-            current = ws.row_values(1)
-            current_norm = [c.strip() for c in current]
-            if current_norm[:len(desired_header)] != desired_header:
-                ws.update('A1:H1', [desired_header])
-        except Exception:
-            pass
-        return ws
-    except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=title, rows=1, cols=20)
-        header = [
-            "timestamp",
-            "site",
-            "http_full",
-            "http_status",
-            "response_ms",
-            "response_time",
-            "result",
-            "notes"
-        ]
-        ws.append_row(header, value_input_option="RAW")
-        return ws
-
-
-def append_rows(ws: gspread.Worksheet, rows: List[List[str]]):
-    if not rows:
-        return
-    ws.append_rows(rows, value_input_option="RAW")
 
 
 # --------------- Telegram ---------------
@@ -686,10 +611,6 @@ LABELS = {"http_404": "404", "http_5xx": "5xx", "other": "неожиданный
           "redirect": "ошибка редиректа", "content_error": "ошибка содержимого",
           "timeout": "таймаут", "network": "ошибка сети",
           "proxy": "ошибка прокси, доступность сайта не подтверждена"}
-SHEET_RESULTS = {"http_404": "ERROR_404", "http_5xx": "ERROR_5XX",
-                 "content_error": "ERROR_CONTENT", "tls": "SERT_INVALID",
-                 "redirect": "ERROR_REDIRECT", "other": "ERROR_STATUS",
-                 "network": "NETWORK_ERROR", "timeout": "TIMEOUT", "proxy": "PROXY_ERROR"}
 
 
 def register_error(state, key, timestamp, reason):
@@ -788,7 +709,7 @@ def notify_site(site, cfg, timestamp, groups, pages):
     save_alert_state(cfg.get("alert_state_file", ""), state)
 
 
-def run_for_site(site, urls, cfg, gc, ws):
+def run_for_site(site, urls, cfg):
     timestamp = now_local_str(cfg["timezone"])
     groups = certificate_groups(site, urls, cfg)
     probe_groups(groups, cfg)
@@ -802,21 +723,17 @@ def run_for_site(site, urls, cfg, gc, ws):
         pages.append(page)
         record(cfg, "page", page_record(page, cfg))
 
-    rows, ssl_results = [], []
+    ssl_results = []
     counts = Counter()
     unmapped = []
     for page in pages:
-        result = page.result
-        verdict, facts = result.verdict, result.facts
+        verdict = page.result.verdict
         if verdict.ok:
             continue
         kind = verdict.kind
         counts[{"http_404": "404", "http_5xx": "5xx", "content_error": "content"}.get(kind, kind)] += 1
         if kind == "tls" and not any(urlsplit(page.url).hostname in g.hosts for g in groups):
             unmapped.append(page)
-        rows.append([timestamp, site, display_url(page.url), str(facts.status or ""),
-                     f"{facts.elapsed_ms:.0f}", f"{facts.elapsed_ms/1000:.3f}",
-                     SHEET_RESULTS[kind], verdict.reason])
         logger.error("PAGE_ERROR site=%s type=%s url=%s detail=%s",
                      site, kind, display_url(page.url), verdict.reason)
 
@@ -832,18 +749,9 @@ def run_for_site(site, urls, cfg, gc, ws):
         record(cfg, "ssl", {"site": site, "group": group.name, "probe": group.status,
                             "host": group.representative, "reason": group.reason,
                             "failed_pages": len(failures)})
-        if group.status == "tls":
-            rows.append([timestamp, site, group.representative, "", "", "",
-                         "SERT_INVALID", group.reason])
 
     if cfg["alerts_enabled"]:
         notify_site(site, cfg, timestamp, ssl_results, pages)
-    if ws is not None:
-        try:
-            append_rows(ws, rows)
-        except Exception as exc:
-            logger.error("Sheets write failed: %s", type(exc).__name__)
-            cfg["report_error"] = True
 
     failed = sum(counts.values())
     ssl_errors = sum(g.status == "tls" or bool(failures) for g, failures in ssl_results)
@@ -860,7 +768,7 @@ def update_stats(cfg, total, success, incomplete):
     if not cfg.get("stats_file"):
         return
     path = Path(cfg["stats_file"])
-    day = sheet_name_for_today(cfg["timezone"])
+    day = stats_day(cfg["timezone"])
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     entry = data.setdefault(day, {})
     increments = {"runs": 1, "success": int(success), "failure": int(not success),
@@ -917,18 +825,9 @@ def main():
     if not urls:
         logger.error("INCOMPLETE: no URLs to check")
 
-    gc = ws = None
-    if urls and cfg["spreadsheet_id"] and cfg["gsa_json"]:
-        try:
-            gc = get_gspread_client(cfg["gsa_json"])
-            ws = ensure_worksheet(gc, cfg["spreadsheet_id"], "Лист 1")
-        except Exception as exc:
-            logger.error("Sheets initialization failed: %s", type(exc).__name__)
-            cfg["report_error"] = True
-
     for site, site_urls in groups.items():
         try:
-            result = run_for_site(site, site_urls, cfg, gc, ws)
+            result = run_for_site(site, site_urls, cfg)
             for name in ("num_pages", "num_ok", "num_failed", "ssl_errors", "ssl_missing"):
                 total[name] += result[name]
             total["ssl_sites"] += int(result["ssl_invalid"])

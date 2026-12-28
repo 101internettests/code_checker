@@ -92,7 +92,7 @@ class MonitorTests(unittest.TestCase):
         self.cfg = dict(timezone="UTC", timeout_seconds=2, alerts_enabled=True,
                         success_alerts_enabled=False, bot_token="", chat_id="",
                         content_error_substrings=["Fatal error"], urls_file="unused",
-                        url_column_name="url", spreadsheet_id="", gsa_json="",
+                        url_column_name="url",
                         alert_state_file=str(self.root / "alerts.json"),
                         results_file=str(self.root / "pages.jsonl"),
                         stats_file=str(self.root / "stats.json"))
@@ -100,7 +100,6 @@ class MonitorTests(unittest.TestCase):
         self.get = self.mock("request_with_timing")
         self.ssl = self.mock("check_ssl_valid")
         self.ssl.return_value = (True, None)
-        self.sheet = self.mock("append_rows")
         block = patch("requests.sessions.Session.request", side_effect=AssertionError("network"))
         block.start()
         self.addCleanup(block.stop)
@@ -114,7 +113,7 @@ class MonitorTests(unittest.TestCase):
 
     def site(self, *results):
         self.get.side_effect = results
-        return monitor.run_for_site(SITE, [r.original_url for r in results], self.cfg, None, True)
+        return monitor.run_for_site(SITE, [r.original_url for r in results], self.cfg)
 
     def records(self):
         return [json.loads(s) for s in Path(self.cfg["results_file"]).read_text("utf-8").splitlines()]
@@ -259,13 +258,13 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.tg.call_count, 3)
         self.assertIn("✅", self.tg.call_args.args[2])
 
-    def test_sheet_counts_and_masking(self):
+    def test_record_counts_and_masking(self):
         url = A + "?phone=12345678900"
         result = self.site(facts(url, 204), facts(B, 200, text="Fatal error"))
         self.assertEqual(result["num_failed"], 2)
-        self.assertEqual([row[6] for row in self.sheet.call_args.args[1]],
-                         ["ERROR_STATUS", "ERROR_CONTENT"])
-        output = str(self.records()) + str(self.tg.call_args_list) + str(self.sheet.call_args_list)
+        self.assertEqual([r["result"] for r in self.records() if r["stage"] == "page"],
+                         ["other", "content_error"])
+        output = str(self.records()) + str(self.tg.call_args_list)
         self.assertNotIn("12345678900", output)
 
     def run_main(self, urls):
@@ -298,6 +297,24 @@ class MonitorTests(unittest.TestCase):
             self.assertFalse(self.run_main(urls))
         self.tg.assert_not_called()
         self.assertEqual(self.stats()["incomplete_runs"], 3)
+
+    def test_legacy_ci_variables_do_not_affect_monitoring(self):
+        env = {"SPREADSHEET_ID": "unused", "GOOGLE_SERVICE_ACCOUNT_JSON": "missing.json",
+               "SHEET_MODE": "unused", "URLS_FILE": "unused", "ALERTS_ENABLED": "false",
+               "SUCCESS_ALERTS_ENABLED": "false", "STATS_FILE": self.cfg["stats_file"],
+               "MONITOR_RESULTS_FILE": self.cfg["results_file"]}
+        self.get.return_value = facts()
+        with patch.dict(monitor.os.environ, env, clear=True), patch.object(monitor, "load_dotenv"), \
+                patch.object(monitor, "read_url_list", return_value=[A]):
+            self.assertTrue(monitor.main())
+        self.assertFalse(self.records()[-1]["incomplete"])
+        self.assertEqual(self.stats()["success"], 1)
+
+    def test_local_report_error_still_makes_run_incomplete(self):
+        self.cfg["results_file"] = str(self.root)
+        self.get.return_value = facts()
+        self.assertFalse(self.run_main([A]))
+        self.assertEqual(self.stats()["incomplete_runs"], 1)
 
     def test_incomplete_policy(self):
         path = self.root / "policy.json"

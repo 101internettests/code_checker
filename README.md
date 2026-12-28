@@ -54,8 +54,11 @@ PROXY_BYPASS_DOMAINS=mts-home-online.ru
 python -m unittest discover -s tests -v
 ```
 
-Проверки в `tests/` подменяют HTTP, SSL, Telegram и Sheets, используют временные файлы.
-Отдельные `test_tg.py` и `test_gs_write.py` в корне обращаются к реальным сервисам.
+Проверки в каталоге tests используют временные файлы и подменяют HTTP, SSL и Telegram.
+Скрипт test_tg.py в корне отправляет реальное сообщение.
+
+Реестр URLS_FILE читается из Excel. Результаты сохраняются в журнале Jenkins,
+JSONL и суточной статистике. Уведомления отправляются через Telegram.
 
 ### Правила проверки
 
