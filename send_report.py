@@ -81,7 +81,11 @@ def send_report():
                 f"✅ Успешных: {success}\n"
                 f"❌ С ошибками: {failure}\n"
                 f"Ошибок страниц: {failed_pages}\n"
-                f"SSL-проблем: {ssl_issues}"
+                f"Сайтов с SSL-проблемами за прогоны: {ssl_issues}\n"
+                f"Ошибок редиректов: {stats.get('redirect_errors', 0)}\n"
+                f"Неполных прогонов: {stats.get('incomplete_runs', 0)}\n"
+                f"Непроверенных SSL-групп за прогоны: {stats.get('ssl_unchecked', 0)}\n"
+                f"Неподтверждённых маршрутов за прогоны: {stats.get('unconfirmed_routes', 0)}"
             )
 
     _send_message(msg)

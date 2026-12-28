@@ -1,27 +1,34 @@
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import logging
 import os
 import random
-import ssl
+import re
 import socket
+import ssl
 import time
-import html
-import logging
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import datetime
-from zoneinfo import ZoneInfo
-from typing import List, Dict, Tuple, Optional
-
-import requests
-import pandas as pd
-import gspread
-from google.oauth2.service_account import Credentials
-from dotenv import load_dotenv
-import tldextract
-from requests.packages.urllib3.exceptions import InsecureRequestWarning
-import json
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
-# Suppress warnings when verify=False is used intentionally to fetch status codes despite SSL issues
-requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)
+import gspread
+import pandas as pd
+import requests
+import tldextract
+from dotenv import load_dotenv
+from google.oauth2.service_account import Credentials
 
+from landing_policy import Hop, ResponseFacts, Verdict, evaluate, parse_rules, public_url
+
+# Use the package's bundled suffix list; grouping must not make network requests.
+extract_domain = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
 
 # --------------- Configuration ---------------
 DEFAULT_TIMEOUT_SECONDS = 20
@@ -30,15 +37,6 @@ DEFAULT_TZ = os.environ.get("TZ", "Europe/Moscow")
 
 # --------------- Logging ---------------
 LOGS_DIR = os.path.join(os.path.dirname(__file__), "logs")
-os.makedirs(LOGS_DIR, exist_ok=True)
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(os.path.join(LOGS_DIR, "availability.log"), encoding="utf-8"),
-        logging.StreamHandler()
-    ]
-)
 logger = logging.getLogger(__name__)
 _PROXY_MISSING_ENV_LOGGED = False
 ERROR_ALERT_MENTION = "@Vlados_DudeQA_bot"
@@ -53,7 +51,11 @@ def load_config() -> dict:
         "urls_file": os.getenv("URLS_FILE", ""),
         "url_column_name": os.getenv("URL_COLUMN_NAME", "url"),
         "timeout_seconds": int(os.getenv("TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT_SECONDS))),
-        "ssl_check_mode": os.getenv("SSL_CHECK_MODE", "base"),  # base|per_host
+        "policy_file": os.getenv("MONITOR_POLICY_FILE", "").strip(),
+        "results_file": os.getenv("MONITOR_RESULTS_FILE", os.path.join(LOGS_DIR, "results.jsonl")),
+        "build": os.getenv("BUILD_NUMBER", "local"),
+        "build_url": os.getenv("BUILD_URL", ""),
+        "environment": os.getenv("MONITOR_ENV", "unspecified"),
         "spreadsheet_id": os.getenv("SPREADSHEET_ID", ""),
         "gsa_json": os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", ""),
         "bot_token": os.getenv("BOT_TOKEN", ""),
@@ -149,11 +151,10 @@ def load_config() -> dict:
 
     try:
         logger.info(
-            "Config: ALERTS_ENABLED=%s SUCCESS_ALERTS_ENABLED=%s SHEET_MODE=%s CHAT_ID=%s USE_TELEGRAM_PROXY=%s PROXY_FALLBACK_ENABLED=%s PROXY_BYPASS_DOMAINS=%s",
+            "Config: ALERTS_ENABLED=%s SUCCESS_ALERTS_ENABLED=%s SHEET_MODE=%s USE_TELEGRAM_PROXY=%s PROXY_FALLBACK_ENABLED=%s PROXY_BYPASS_DOMAINS=%s",
             config["alerts_enabled"],
             config.get("success_alerts_enabled", True),
             config.get("sheet_mode"),
-            config.get("chat_id"),
             config.get("use_telegram_proxy", False),
             config.get("proxy_fallback_enabled", False),
             ",".join(config.get("proxy_bypass_domains", [])) or "-",
@@ -195,10 +196,8 @@ def extract_site_domain(url: str) -> Tuple[str, str]:
     site_base_domain is registrable domain like example.com
     host is hostname like moskva.example.com
     """
-    parsed = tldextract.extract(url)
-    registered_domain = f"{parsed.domain}.{parsed.suffix}" if parsed.suffix else parsed.domain
-    host = url.split("//")[-1].split("/")[0]
-    return registered_domain, host
+    parsed = extract_domain(url)
+    return (f"{parsed.domain}.{parsed.suffix}" if parsed.suffix else parsed.domain), urlsplit(url).hostname
 
 
 def _proxy_config(proxy_url: str) -> Dict[str, str]:
@@ -213,15 +212,6 @@ def _select_proxy(proxy_urls: List[str], index: int = 0) -> Optional[Dict[str, s
     return _proxy_config(proxy_urls[index])
 
 
-def _proxy_label(proxy_url: str) -> str:
-    try:
-        # Hide credentials; show only host:port
-        hostport = proxy_url.split("@")[ -1 ]
-        return hostport
-    except Exception:
-        return "proxy"
-
-
 def _should_use_direct(direct_percent: int) -> bool:
     if direct_percent <= 0:
         return False
@@ -232,7 +222,6 @@ def _should_use_direct(direct_percent: int) -> bool:
 
 # --------------- Alert State (persistent) ---------------
 def _state_key(site: str, page: Optional[str], error_type: str) -> str:
-    # error_type: ssl_site | http_5xx | http_404 | timeout
     page_part = page or ""
     return f"{site}||{page_part}||{error_type}"
 
@@ -258,8 +247,9 @@ def save_alert_state(path: str, state: Dict[str, dict]):
         p = Path(path)
         if p.parent and not p.parent.exists():
             p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
     except Exception as e:
         logger.error("Failed to save alert state %s: %s", path, e)
 
@@ -285,13 +275,7 @@ def check_ssl_valid(domain: str, timeout: int = 30) -> Tuple[bool, Optional[str]
                 cert = ssock.getpeercert()
                 if not cert:
                     return False, "SSL_CERT_ERROR: сертификат не получен"
-                not_after = cert.get("notAfter")
-                if not_after:
-                    # Example format: 'Jun 15 08:12:23 2026 GMT'
-                    expiry_dt = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z")
-                    if expiry_dt <= datetime.utcnow():
-                        return False, f"SSL_CERT_EXPIRED: сертификат истёк {expiry_dt} UTC"
-                # If handshake succeeded and not expired, we consider valid
+                # The default SSL context verifies expiry, trust and host identity.
                 return True, None
     except ssl.SSLCertVerificationError as e:
         return False, f"SSL_CERT_ERROR: ошибка верификации сертификата: {e}"
@@ -307,52 +291,43 @@ def is_certificate_error(detail: Optional[str]) -> bool:
 
 
 # --------------- HTTP Request ---------------
-def _is_proxy_failure(error: Optional[str]) -> bool:
-    """Identify proxy transport failures without labeling the target site unavailable."""
-    return bool(error) and error.startswith(("PROXY_ERROR:", "PROXY_CONFIRMATION_ERROR:"))
-
-
-def request_with_timing(url: str, timeout: int, verify_ssl: bool = True, proxies: Optional[Dict[str, str]] = None) -> Tuple[Optional[int], float, Optional[str], Optional[str]]:
-    """
-    Returns (status_code, response_ms, error_message, text_snippet)
-    status_code is None on network/timeout error
-    """
+def request_with_timing(url, timeout, verify_ssl=True, proxies=None) -> ResponseFacts:
     start = time.perf_counter()
+    response = None
+    error = None
     try:
-        resp = requests.get(url, timeout=timeout, allow_redirects=True, verify=verify_ssl, proxies=proxies)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        # Limit response text to avoid huge memory usage
-        text_snippet: Optional[str]
-        try:
-            text_snippet = resp.text[:8192]
-        except Exception:
-            text_snippet = None
-        return resp.status_code, elapsed_ms, None, text_snippet
+        response = requests.get(url, timeout=timeout, allow_redirects=True,
+                                verify=verify_ssl, proxies=proxies)
+    except requests.exceptions.TooManyRedirects as exc:
+        response, error = exc.response, "REDIRECT_LOOP"
     except requests.Timeout:
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        return None, elapsed_ms, "timeout", None
-    except requests.exceptions.SSLError as e:
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        return None, elapsed_ms, f"SSL_ERROR: {e}", None
-    except requests.exceptions.ProxyError as e:
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        return None, elapsed_ms, f"PROXY_ERROR: {e}", None
-    except requests.exceptions.ConnectionError as e:
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        detail = str(e)
-        detail_lower = detail.lower()
-        if "name or service not known" in detail_lower or "nodename nor servname" in detail_lower or "temporary failure in name resolution" in detail_lower or "getaddrinfo failed" in detail_lower:
-            error_kind = "DNS_ERROR"
-        elif "connection refused" in detail_lower:
-            error_kind = "CONNECTION_REFUSED"
-        elif "connection reset" in detail_lower or "reset by peer" in detail_lower:
-            error_kind = "CONNECTION_RESET"
+        error = "timeout"
+    except requests.exceptions.SSLError:
+        error = "SSL_ERROR"
+    except requests.exceptions.ProxyError:
+        error = "PROXY_ERROR"
+    except requests.exceptions.ConnectionError as exc:
+        detail = str(exc).lower()
+        if any(s in detail for s in ("name or service not known", "nodename nor servname",
+                                     "temporary failure in name resolution", "getaddrinfo failed",
+                                     "failed to resolve")):
+            error = "DNS_ERROR"
+        elif "connection refused" in detail:
+            error = "CONNECTION_REFUSED"
+        elif "connection reset" in detail or "reset by peer" in detail:
+            error = "CONNECTION_RESET"
         else:
-            error_kind = "CONNECTION_ERROR"
-        return None, elapsed_ms, f"{error_kind}: {detail}", None
-    except requests.RequestException as e:
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        return None, elapsed_ms, f"REQUEST_ERROR: {e}", None
+            error = "CONNECTION_ERROR"
+    except requests.RequestException:
+        error = "REQUEST_ERROR"
+
+    elapsed = (time.perf_counter() - start) * 1000
+    if response is None:
+        return ResponseFacts(url, None, None, elapsed, error, verified=verify_ssl)
+    history = tuple(Hop(r.status_code, r.url, urljoin(r.url, r.headers["Location"]))
+                    for r in response.history)
+    return ResponseFacts(url, response.url, response.status_code, elapsed, error,
+                         response.text[:8192], history, verify_ssl)
 
 
 # --------------- Google Sheets ---------------
@@ -480,16 +455,16 @@ def send_telegram_message(
                 timeout=timeout,
             )
             if not resp.ok:
-                logger.error("Telegram proxy error: status=%s body=%s", resp.status_code, (resp.text or "")[:180])
+                logger.error("Telegram proxy error: status=%s", resp.status_code)
             return
         except requests.Timeout:
             logger.error("Telegram proxy timeout after %ss", timeout)
             return
         except requests.RequestException as e:
-            logger.error("Telegram proxy transport error: %s", e)
+            logger.error("Telegram proxy transport error: %s", type(e).__name__)
             return
         except Exception as e:
-            logger.error("Telegram proxy unexpected error: %s", e)
+            logger.error("Telegram proxy unexpected error: %s", type(e).__name__)
             return
 
     if not bot_token or not chat_id:
@@ -502,9 +477,9 @@ def send_telegram_message(
             timeout=10
         )
         if not resp.ok:
-            logger.error("Telegram API error: status=%s body=%s", resp.status_code, resp.text)
+            logger.error("Telegram API error: status=%s", resp.status_code)
     except Exception as e:
-        logger.error("Failed to send Telegram message: %s", e)
+        logger.error("Failed to send Telegram message: %s", type(e).__name__)
 
 
 # --------------- Core Logic ---------------
@@ -531,961 +506,468 @@ def group_urls_by_site(urls: List[str]) -> Dict[str, List[str]]:
     return groups
 
 
-def run_for_site(site: str, urls: List[str], cfg: dict, gc: Optional[gspread.Client], ws: Optional[gspread.Worksheet]):
-    tz = cfg["timezone"]
-    timestamp = now_local_str(tz)
+@dataclass(frozen=True)
+class Attempt:
+    path: str
+    facts: ResponseFacts
+    verdict: Verdict
+
+
+@dataclass(frozen=True)
+class Page:
+    url: str
+    attempts: tuple
+    selected: int
+
+    @property
+    def result(self):
+        return self.attempts[self.selected]
+
+
+def check_page(url, site, cfg):
+    bypass = site.lower() in cfg.get("proxy_bypass_domains", [])
+    proxies = cfg.get("proxy_urls", [])
+    direct = (bypass or not cfg.get("proxies_enabled") or not proxies
+              or _should_use_direct(cfg.get("proxy_direct_percent", 0)))
+    primary = None if direct else 0
+    rule = cfg.get("routes", {}).get(url)
+
+    def attempt(index):
+        path = "direct" if index is None else f"proxy-{index + 1}"
+        proxy = None if index is None else _select_proxy(proxies, index)
+        facts = request_with_timing(url, cfg["timeout_seconds"], verify_ssl=True, proxies=proxy)
+        return Attempt(path, facts, evaluate(facts, rule, cfg.get("content_error_substrings", [])))
+
+    first = attempt(primary)
+    fallback = 0 if direct else 1
+    if (first.verdict.ok or bypass or not cfg.get("proxy_fallback_enabled")
+            or fallback >= len(proxies)):
+        return Page(url, (first,), 0)
+    second = attempt(fallback)
+    # A proxy failure cannot disprove the original failure. A TLS failure is sticky.
+    keep_first = first.verdict.kind == "tls" or second.verdict.kind == "proxy"
+    if second.verdict.kind in {"network", "timeout"} and first.verdict.kind != "proxy":
+        keep_first = True
+    return Page(url, (first, second), 0 if keep_first else 1)
+
+
+def display_url(url):
+    if not url:
+        return None
+    parts = urlsplit(url)
+    path = re.sub(r"\+?\d{10,}", "[masked]", parts.path)
+    return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], path,
+                       "masked" if parts.query else "", ""))
+
+
+def case_id(url):
+    return hashlib.sha256(url.encode()).hexdigest()[:20]
+
+
+def page_record(page, cfg):
+    rule = cfg.get("routes", {}).get(page.url)
+    expected = {"status": 200}
+    if rule:
+        expected.update(step=rule.step, code=rule.code, required=rule.required,
+                        final_url=display_url(rule.final_url), parameters="exact")
+    attempts = []
+    for attempt in page.attempts:
+        f = attempt.facts
+        attempts.append({
+            "path": attempt.path, "ms": round(f.elapsed_ms), "status": f.status,
+            "final_url": display_url(f.final_url), "result": attempt.verdict.kind,
+            "reason": attempt.verdict.reason,
+            "history": [{"code": h.code, "from": display_url(h.source),
+                         "to": display_url(h.target)} for h in f.history],
+        })
+    return {"case_id": case_id(page.url), "url": display_url(page.url), "expected": expected,
+            "attempts": attempts, "selected": page.selected, "result": page.result.verdict.kind}
+
+
+def record(cfg, stage, data):
+    item = {"stage": stage, "build": cfg.get("build", "local"),
+            "environment": cfg.get("environment", "unspecified"), **data}
+    line = json.dumps(item, ensure_ascii=False)
+    logger.info("MONITOR %s", line)
+    if cfg.get("results_file"):
+        try:
+            with open(cfg["results_file"], "a", encoding="utf-8") as out:
+                out.write(line + "\n")
+        except OSError as exc:
+            logger.error("Results write failed: %s", type(exc).__name__)
+            cfg.update(results_file="", report_error=True)
+
+
+@dataclass
+class CertificateGroup:
+    name: str
+    hosts: set
+    representative: Optional[str]
+    status: str = "skipped"
+    reason: str = ""
+
+
+def certificate_groups(site, urls, cfg):
+    hosts = {urlsplit(u).hostname for u in urls if urlsplit(u).scheme == "https"}
+    configured = cfg.get("ssl_groups", {}).get(site)
+    if cfg.get("policy_invalid"):
+        return [CertificateGroup(site, hosts, None, reason="invalid_policy")] if hosts else []
+    if configured is None:
+        if not hosts:
+            return []
+        # Preserve site grouping unless independent certificates are explicitly mapped.
+        # Prefer a stable subdomain. Never synthesize a root or www outside the registry.
+        representative = min(hosts, key=lambda host: (host == site, host))
+        return [CertificateGroup(site, hosts, representative)]
+    remaining = hosts.copy()
+    groups = []
+    for name, spec in configured.items():
+        members = hosts.intersection(spec["hosts"])
+        remaining -= members
+        rep = spec.get("representative")
+        if not rep and members == {site}:
+            rep = site
+        reason = ("missing_representative" if not rep else
+                  "representative_not_in_registry" if rep not in members else "")
+        groups.append(CertificateGroup(name, members, rep, reason=reason))
+    if remaining:
+        groups.append(CertificateGroup("unmapped", remaining, None, reason="unmapped_hosts"))
+    return groups
+
+
+def probe_groups(groups, cfg):
+    for group in groups:
+        if group.reason:
+            continue
+        try:
+            ok, detail = check_ssl_valid(group.representative, timeout=cfg["timeout_seconds"])
+        except OSError:
+            ok, detail = False, "SSL_CONNECTION_ERROR"
+        group.status = "ok" if ok else "tls" if is_certificate_error(detail) else "unavailable"
+        group.reason = (detail or "").split(":", 1)[0]
+
+
+def load_policy(cfg):
+    path = cfg.get("policy_file")
+    if not path:
+        return
+    with open(path, encoding="utf-8-sig") as f:
+        data = json.load(f)
+    if (not isinstance(data, dict) or data.keys() - {"routes", "ssl_groups"}
+            or not isinstance(data.get("routes", []), list)
+            or not isinstance(data.get("ssl_groups", {}), dict)):
+        raise ValueError("Invalid monitoring policy")
+    cfg["routes"], cfg["rule_issues"] = parse_rules(data.get("routes", []))
+    cfg["ssl_groups"] = data.get("ssl_groups", {})
+    for site, groups in cfg["ssl_groups"].items():
+        assigned = set()
+        if (not re.fullmatch(r"[a-z0-9.-]+", site)
+                or not isinstance(groups, dict) or not groups):
+            raise ValueError("Invalid certificate groups")
+        for name, spec in groups.items():
+            if (not re.fullmatch(r"[\w.-]+", name) or name == "unmapped"
+                    or not isinstance(spec, dict) or not isinstance(spec.get("hosts"), list)
+                    or not spec["hosts"] or spec.keys() - {"hosts", "representative"}):
+                raise ValueError("Invalid certificate group")
+            for host in spec["hosts"]:
+                if (not isinstance(host, str) or (not host.endswith("." + site) and host != site)
+                        or host in assigned or not re.fullmatch(r"[a-z0-9.-]+", host)):
+                    raise ValueError("Invalid or overlapping host")
+                assigned.add(host)
+            rep = spec.get("representative")
+            if rep is not None and not isinstance(rep, str):
+                raise ValueError("Invalid representative")
+            if rep and (rep not in spec["hosts"] or (rep == site and len(spec["hosts"]) > 1)):
+                raise ValueError("Invalid representative")
+
+
+# State keys for existing categories remain readable after the upgrade.
+LABELS = {"http_404": "404", "http_5xx": "5xx", "other": "неожиданный HTTP-статус",
+          "redirect": "ошибка редиректа", "content_error": "ошибка содержимого",
+          "timeout": "таймаут", "network": "ошибка сети",
+          "proxy": "ошибка прокси, доступность сайта не подтверждена"}
+SHEET_RESULTS = {"http_404": "ERROR_404", "http_5xx": "ERROR_5XX",
+                 "content_error": "ERROR_CONTENT", "tls": "SERT_INVALID",
+                 "redirect": "ERROR_REDIRECT", "other": "ERROR_STATUS",
+                 "network": "NETWORK_ERROR", "timeout": "TIMEOUT", "proxy": "PROXY_ERROR"}
+
+
+def register_error(state, key, timestamp, reason):
+    entry = state.setdefault(key, {})
+    if not entry.get("active"):
+        entry.update(first_seen=timestamp, consecutive_runs=0, last_notified_step=0)
+    entry.setdefault("first_seen", timestamp)
+    runs = entry["consecutive_runs"] = int(entry.get("consecutive_runs", 0)) + 1
+    entry.update(active=True, last_status_code=reason)
+    notify, step = should_notify(runs, int(entry.get("last_notified_step", 0)))
+    if notify:
+        entry["last_notified_step"] = step
+        return f"Прогон ошибки: {step}. Первая фиксация: {entry['first_seen']}"
+    return None
+
+
+def notify_site(site, cfg, timestamp, groups, pages):
     state = load_alert_state(cfg.get("alert_state_file", ""))
-    content_error_substrings = [s.lower() for s in cfg.get("content_error_substrings", [])]
 
-    # SSL check
-    ssl_valid = True
-    ssl_detail = None
-    if cfg["ssl_check_mode"] == "per_host":
-        unique_hosts = {extract_site_domain(u)[1] for u in urls}
-        for host in unique_hosts:
-            ok, detail = check_ssl_valid(host)
-            if not ok:
-                if is_certificate_error(detail):
-                    ssl_valid, ssl_detail = False, detail
-                else:
-                    logger.warning("SSL probe connection failed for %s: %s; classify during HTTP check", host, detail)
-                break
-    else:
-        # Base mode: try apex and www-variant; consider valid if any passes
-        domains_to_try = [site]
-        if site.startswith("www."):
-            apex = site[4:]
-            if apex:
-                domains_to_try.append(apex)
+    def send(title, *details):
+        lines = [title, f"Сайт: {site}", f"Время проверки: {timestamp}", *details]
+        if cfg.get("build_url"):
+            lines.append(cfg["build_url"])
+        send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(lines)[:3500])
+
+    def listing(items):
+        more = f"\nЕщё страниц: {len(items) - 10}" if len(items) > 10 else ""
+        return "\n".join(items[:10]) + more
+
+    # A failing probe and any number of failing GETs share one incident per group.
+    for group, failures in groups:
+        key = _state_key(site, None if group.name == site else group.name, "ssl_site")
+        old = state.get(key, {})
+        failed_ids = {case_id(p.url) for p in failures}
+        outstanding = set(old.get("affected", [])) | failed_ids
+        info = f"Группа: {group.name}. Представитель: {group.representative or 'не задан'}"
+        if failed_ids or group.status == "tls":
+            repeat = register_error(state, key, timestamp, group.reason or "SSL_ERROR")
+            state[key]["affected"] = sorted(outstanding)
+            if repeat:
+                send("❌ [ALERT] Ошибка SSL/TLS", info, repeat,
+                     f"Страниц с ошибкой TLS: {len(failures)}",
+                     listing([display_url(p.url) for p in failures]))
+        elif old.get("active") and group.status == "ok":
+            confirmed = {case_id(p.url) for p in pages if p.result.verdict.ok
+                         and urlsplit(p.url).hostname in group.hosts}
+            if outstanding <= confirmed and not cfg.get("policy_invalid"):
+                del state[key]
+                send("✅ [ALERT] SSL/TLS восстановлен", info)
+
+    active, triggered, recovered = defaultdict(list), defaultdict(list), []
+    for page in pages:
+        verdict = page.result.verdict
+        url, label = page.url, display_url(page.url)
+        page_id = case_id(url)
+        # Do not call an old route healthy when its contract has disappeared.
+        if verdict.ok and (url not in cfg.get("routes", {}) and (
+                _state_key(site, page_id, "redirect") in state
+                or _state_key(site, url, "redirect") in state)):
+            cfg["lost_routes"] = cfg.get("lost_routes", 0) + 1
+            logger.warning("UNCONFIRMED_ROUTE missing_rule case_id=%s", page_id)
+            continue
+        if verdict.ok and any(urlsplit(url).hostname in g.hosts and g.status == "tls"
+                              for g, _ in groups):
+            continue
+        was_active = False
+        for kind in LABELS:
+            key = _state_key(site, page_id, kind)
+            legacy = _state_key(site, url, kind)
+            if legacy in state:
+                state[key] = state.pop(legacy)
+            if kind != verdict.kind and key in state:
+                # Changing category is not a recovery. Unobserved URLs are untouched.
+                was_active |= bool(state.pop(key).get("active"))
+        if verdict.ok:
+            if was_active:
+                recovered.append(label)
+        elif verdict.kind != "tls":
+            key = _state_key(site, page_id, verdict.kind)
+            repeat = register_error(state, key, timestamp, verdict.reason)
+            detail = f"{label} — {verdict.reason}"
+            active[verdict.kind].append(detail)
+            if repeat:
+                triggered[verdict.kind].append((detail, repeat))
+    for kind, events in triggered.items():
+        affected = active[kind]
+        title = f"❌ [ALERT] {LABELS[kind]}"
+        if (len(affected) > 5 or kind in {"network", "proxy", "timeout"}
+                or len(affected) == len(pages)):
+            send(title, f"Страниц: {len(affected)}", events[0][1], listing(affected))
         else:
-            domains_to_try.append(f"www.{site}")
-
-        check_results: List[Tuple[str, bool, Optional[str]]] = []
-        ssl_valid = False
-        for dom in domains_to_try:
-            ok, detail = check_ssl_valid(dom)
-            check_results.append((dom, ok, detail))
-            if ok:
-                ssl_valid = True
-                break
-        if not ssl_valid:
-            # Aggregate details for both attempts to aid troubleshooting
-            details_joined = "; ".join([
-                f"{d}: {det or 'unknown error'}" for (d, ok, det) in check_results if not ok
-            ])
-            certificate_failures = [
-                (d, det) for (d, ok, det) in check_results
-                if not ok and is_certificate_error(det)
-            ]
-            if certificate_failures:
-                ssl_detail = details_joined or "SSL_CERT_ERROR: сертификат недействителен"
-            else:
-                # A failed TCP/DNS/SSL probe is not proof of a bad certificate.
-                # Let the HTTP request classify the actual failure instead.
-                ssl_valid = True
-                logger.warning(
-                    "SSL probe could not connect to %s: %s; classify during HTTP check",
-                    site,
-                    details_joined or "unknown connection error",
-                )
-
-    rows_to_append: List[List[str]] = []
-    errors_404: List[str] = []
-    errors_5xx: List[Tuple[str, int]] = []
-    errors_timeout: List[str] = []
-    errors_network: List[str] = []
-    errors_proxy: List[str] = []
-    errors_other: List[Tuple[str, int]] = []
-    errors_content: List[Tuple[str, str]] = []  # (url, content_note)
-
-    # If SSL invalid, alert but continue to perform HTTP checks; mark rows with note
-    ssl_note: Optional[str] = None
-    ssl_invalid_flag = False
-    if not ssl_valid:
-        logger.error("[%s] SSL invalid: %s", site, ssl_detail)
-        ssl_note = ssl_detail or "сертификат недействителен"
-        ssl_invalid_flag = True
-        # Запишем отдельную строку о проблеме SSL в хранилище (Google Sheets)
-        # чтобы было видно SSL-ошибки, а не только HTTP-коды
-        rows_to_append.append([
-            timestamp,  # timestamp
-            site,       # site
-            site,       # http_full (для SSL-ошибки фиксируем базовый домен)
-            "",         # http_status
-            "",         # response_ms
-            "",         # response_time (sec)
-            "SERT_INVALID",  # result
-            ssl_note or ""
-        ])
-
-    # HTTP checks
-    results = []  # list of tuples (url, host, status, ms, err, content_error, content_note)
-    for u in urls:
-        # If SSL is invalid, bypass verification to still get HTTP status codes
-        proxies = None
-        site_domain, _ = extract_site_domain(u)
-        direct_bypass = site_domain.lower() in cfg.get("proxy_bypass_domains", [])
-        if direct_bypass:
-            logger.info("Using direct connection (proxy bypass) for %s", u)
-        elif cfg.get("proxies_enabled") and cfg.get("proxy_urls"):
-            if _should_use_direct(int(cfg.get("proxy_direct_percent", 0))):
-                logger.info("Using direct connection for %s", u)
-            else:
-                proxies = _select_proxy(cfg["proxy_urls"], 0) or None
-                if proxies and isinstance(proxies, dict) and proxies.get("http"):
-                    try:
-                        label = _proxy_label(proxies.get("http", ""))
-                        logger.info("Using proxy %s for %s", label, u)
-                    except Exception:
-                        pass
-
-        status, ms, err, body_text = request_with_timing(
-            u,
-            cfg["timeout_seconds"],
-            verify_ssl=ssl_valid,  # True normally, False if SSL invalid
-            proxies=proxies
-        )
-
-        # If got an error (timeout, network, or non-2xx/3xx), confirm via proxy from PROXY_URLS
-        def _is_ok(sc: Optional[int]) -> bool:
-            return sc is not None and 200 <= sc < 400
-
-        if (
-            not _is_ok(status)
-            and not direct_bypass
-            and cfg.get("proxy_urls")
-            and cfg.get("proxy_fallback_enabled", False)
-        ):
-            # The first proxy is always tried first. On failure, use the next
-            # configured proxy, so with two proxies the sequence is 1 -> 2.
-            first_proxy = cfg["proxy_urls"][0] if proxies else None
-            fallback_index = 1 if first_proxy else 0
-            confirm_proxies = (
-                _select_proxy(cfg["proxy_urls"], fallback_index)
-                if len(cfg["proxy_urls"]) > fallback_index
-                else None
-            )
-            if confirm_proxies is None:
-                logger.info("No fallback proxy configured for %s", u)
-                c_status, c_ms, c_err, c_body_text = None, 0.0, None, None
-            else:
-                c_status, c_ms, c_err, c_body_text = request_with_timing(
-                    u,
-                    cfg["timeout_seconds"],
-                    verify_ssl=ssl_valid,
-                    proxies=confirm_proxies
-                )
-            if confirm_proxies and isinstance(confirm_proxies, dict) and confirm_proxies.get("http"):
-                try:
-                    label2 = _proxy_label(confirm_proxies.get("http", ""))
-                    logger.info("Confirm via proxy %s for %s", label2, u)
-                except Exception:
-                    pass
-            if _is_ok(c_status):
-                # Suppress error – treat as success
-                status, ms, err, body_text = c_status, c_ms, c_err, c_body_text
-                logger.info("Suppressed error after confirm via proxy for %s", u)
-            else:
-                # If the confirmation itself fails, preserve the original error.
-                # A proxy 407 must not hide a direct DNS/SSL/connection failure.
-                if c_status is None:
-                    proxy_detail = c_err or "proxy confirmation failed"
-                    if err:
-                        err = f"{err}; PROXY_CONFIRMATION_ERROR: {proxy_detail}"
-                    else:
-                        err = f"PROXY_CONFIRMATION_ERROR: {proxy_detail}"
-                    logger.info(
-                        "Proxy confirmation failed; preserving original error for %s: %s",
-                        u,
-                        err,
-                    )
-                else:
-                    # Proxy returned an HTTP error, so use it as confirmation.
-                    status, ms, err, body_text = c_status, c_ms, c_err, c_body_text
-                    logger.info("Error confirmed after confirm via proxy for %s", u)
-
-        _, host = extract_site_domain(u)
-        # Content validation for successful statuses
-        content_error = False
-        content_note = None
-        if status is not None and 200 <= status < 400 and body_text and content_error_substrings:
-            bt_lower = body_text.lower()
-            matched = [s for s in content_error_substrings if s in bt_lower]
-            if matched:
-                content_error = True
-                if len(matched) == 1:
-                    content_note = f"CONTENT_ERROR: contains '{matched[0]}'"
-                else:
-                    content_note = f"CONTENT_ERROR: contains {', '.join([repr(m) for m in matched])}"
-        results.append((u, host, status, ms, err, content_error, content_note or ""))
-
-    # Append to sheet (only errors) and collect aggregation
-    for (_u, host, status, ms, err, content_error, content_note) in results:
-        if status is None:
-            proxy_failure = _is_proxy_failure(err)
-            res = "TIMEOUT" if err == "timeout" else ("PROXY_ERROR" if proxy_failure else "NETWORK_ERROR")
-            note = (f"PROXY_FAILURE: proxy transport failed; site availability is unconfirmed. {err}"
-                    if proxy_failure else (err or ""))
-            if ssl_note:
-                note = (note + ("; " if note else "")) + f"SERT_INVALID: {ssl_note}"
-            rows_to_append.append([
-                timestamp, site, _u, "", f"{ms:.0f}", f"{ms/1000.0:.3f}", res, note
-            ])
-            if err == "timeout":
-                errors_timeout.append(_u)
-            elif proxy_failure:
-                errors_proxy.append(_u)
-            else:
-                errors_network.append(_u)
-        else:
-            is_ok = (200 <= status < 400) and (not content_error)
-            if not is_ok and content_error and (200 <= status < 400):
-                res = "ERROR_CONTENT"
-            else:
-                res = "OK" if is_ok else ("ERROR_404" if status == 404 else ("ERROR_5XX" if 500 <= status < 600 else "ERROR"))
-            if not is_ok:
-                note_parts = []
-                if ssl_note:
-                    note_parts.append(f"SERT_INVALID: {ssl_note}")
-                if content_error and content_note:
-                    note_parts.append(content_note)
-                note = "; ".join(note_parts)
-                rows_to_append.append([
-                    timestamp, site, _u, str(status), f"{ms:.0f}", f"{ms/1000.0:.3f}", res, note
-                ])
-                if status == 404:
-                    errors_404.append(_u)
-                elif 500 <= status < 600:
-                    errors_5xx.append((_u, status))
-                else:
-                    if content_error:
-                        errors_content.append((_u, content_note or "CONTENT_ERROR"))
-                    else:
-                        errors_other.append((_u, status))
-
-    if ws:
-        append_rows(ws, rows_to_append)
-
-    # ---------- Alerts & state logic (per URL) ----------
-    if cfg["alerts_enabled"]:
-        # SSL site-level
-        if ssl_invalid_flag:
-            key = _state_key(site, None, "ssl_site")
-            st = state.get(key, {"active": False, "consecutive_runs": 0, "first_seen": timestamp, "last_notified_step": 0})
-            st["consecutive_runs"] = int(st.get("consecutive_runs", 0)) + 1
-            st["active"] = True
-            notify, step = should_notify(st["consecutive_runs"], int(st.get("last_notified_step", 0)))
-            if notify:
-                parts = [
-                    "❌ [ALERT] Ошибка SSL сертификата",
-                    f"Сайт: {site}",
-                    f"Время проверки: {timestamp}"
-                ]
-                if step in (4, 12, 50):
-                    parts.append(f"Повторный прогон ошибки: {step} (ошибка все еще актуальна)")
-                    if step in (12, 50):
-                        parts.insert(2, f"Время первой фиксации ошибки: {st.get('first_seen', timestamp)}")
-                        parts.insert(3, f"Сколько прогонов подряд падает: {step}")
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-                st["last_notified_step"] = step
-            state[key] = st
-        else:
-            # SSL recovered
-            key = _state_key(site, None, "ssl_site")
-            st = state.get(key)
-            if st and st.get("active"):
-                parts = [
-                    "✅ [ALERT] Проблема с SSL сертификатом восстановлена🔒",
-                    f"Сайт: {site}",
-                    f"Время проверки: {timestamp}"
-                ]
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-                st["active"] = False
-                st["consecutive_runs"] = 0
-                st["last_notified_step"] = 0
-                state[key] = st
-
-        # Build per-URL error sets
-        pages_5xx = [(u, code) for (u, code) in errors_5xx]
-        pages_404 = [u for u in errors_404]
-        pages_timeout = [u for u in errors_timeout]
-        pages_network = [u for u in errors_network]
-        pages_proxy = [u for u in errors_proxy]
-        pages_content = [(u, note) for (u, note) in errors_content]
-
-        def append_page_list(parts: List[str], page_urls: List[str], limit: int = 20):
-            """Add concrete page URLs to an alert without exceeding Telegram limits."""
-            if not page_urls:
-                return
-            parts.append("")
-            parts.append("Страницы:")
-            for page_url in page_urls[:limit]:
-                parts.append(f"- {page_url}")
-            remaining = len(page_urls) - limit
-            if remaining > 0:
-                parts.append(f"... и еще {remaining} страниц")
-
-        # ---------- Recovery detection before updating state ----------
-        current_5xx_set = {u for (u, _c) in pages_5xx}
-        current_404_set = set(pages_404)
-        current_timeout_set = set(pages_timeout)
-        current_network_set = set(pages_network)
-        current_proxy_set = set(pages_proxy)
-
-        prev_active_5xx = set()
-        prev_active_404 = set()
-        prev_active_timeout = set()
-        prev_active_network = set()
-        prev_active_proxy = set()
-        prev_active_content = set()
-        for k, st_old in list(state.items()):
-            try:
-                site_k, page_k, et_k = k.split("||", 2)
-            except ValueError:
-                continue
-            if site_k != site or not st_old or not st_old.get("active"):
-                continue
-            if et_k == "http_5xx":
-                prev_active_5xx.add(page_k)
-            elif et_k == "http_404":
-                prev_active_404.add(page_k)
-            elif et_k == "timeout":
-                prev_active_timeout.add(page_k)
-            elif et_k == "network":
-                prev_active_network.add(page_k)
-            elif et_k == "proxy":
-                prev_active_proxy.add(page_k)
-            elif et_k == "content_error":
-                prev_active_content.add(page_k)
-
-        recovered_5xx = sorted(list(prev_active_5xx - current_5xx_set)) if prev_active_5xx else []
-        recovered_404 = sorted(list(prev_active_404 - current_404_set)) if prev_active_404 else []
-        recovered_timeout = sorted(list(prev_active_timeout - current_timeout_set)) if prev_active_timeout else []
-        recovered_network = sorted(list(prev_active_network - current_network_set)) if prev_active_network else []
-        recovered_proxy = sorted(list(prev_active_proxy - current_proxy_set)) if prev_active_proxy else []
-        current_content_set = {u for (u, _n) in pages_content}
-        recovered_content = sorted(list(prev_active_content - current_content_set)) if prev_active_content else []
-
-        # Send recovery alerts per spec and clear state entries
-        # 5xx recoveries
-        if recovered_5xx:
-            if len(prev_active_5xx) == len(urls) and len(recovered_5xx) == len(urls):
-                parts = [
-                    "✅ [ALERT] Лендинг снова доступен",
-                    f"Все страницы сайта {site} вернули код 200",
-                    f"Время проверки: {timestamp}"
-                ]
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            elif len(recovered_5xx) > 5:
-                parts = [
-                    "✅ [ALERT] Страницы снова доступны",
-                    f"Сайт: {site}",
-                    f"{len(recovered_5xx)} страниц сайта вернули код 200",
-                    f"Время проверки: {timestamp}"
-                ]
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            else:
-                for url_ok in recovered_5xx:
-                    parts = [
-                        "✅ [ALERT] Страница снова доступна",
-                        f"Сайт: {site}",
-                        f"Страница: {url_ok}",
-                        "Код: 200",
-                        f"Время проверки: {timestamp}"
-                    ]
-                    send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            # clear state
-            for url_ok in recovered_5xx:
-                key_del = _state_key(site, url_ok, "http_5xx")
-                if key_del in state:
-                    del state[key_del]
-
-        # 404 recoveries
-        if recovered_404:
-            if len(prev_active_404) == len(urls) and len(recovered_404) == len(urls):
-                parts = [
-                    "✅ [ALERT] Лендинг снова доступен",
-                    f"Все страницы сайта {site} вернули код 200",
-                    f"Время проверки: {timestamp}"
-                ]
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            elif len(recovered_404) > 5:
-                parts = [
-                    "✅ [ALERT] Страницы снова доступны",
-                    f"Сайт: {site}",
-                    f"{len(recovered_404)} страниц сайта вернули код 200",
-                    f"Время проверки: {timestamp}"
-                ]
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            else:
-                for url_ok in recovered_404:
-                    parts = [
-                        "✅ [ALERT] Страница снова доступна",
-                        f"Сайт: {site}",
-                        f"Страница: {url_ok}",
-                        "Код: 200",
-                        f"Время проверки: {timestamp}"
-                    ]
-                    send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            # clear state
-            for url_ok in recovered_404:
-                key_del = _state_key(site, url_ok, "http_404")
-                if key_del in state:
-                    del state[key_del]
-
-        # Timeout recoveries (grouped list)
-        if recovered_timeout:
-            parts = [
-                f"✅ [ALERT] Ожидание ответа страниц на сайте {site} вернулось к нормальным значениям",
-                "",
-                f"Страницы ({len(recovered_timeout)}):"
-            ]
-            for url_ok in recovered_timeout:
-                parts.append(f"- {url_ok}")
-            parts.append("")
-            parts.append(f"Время проверки: {timestamp}")
-            send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            for url_ok in recovered_timeout:
-                key_del = _state_key(site, url_ok, "timeout")
-                if key_del in state:
-                    del state[key_del]
-
-        # Network error recoveries (grouped list)
-        if recovered_network:
-            parts = [
-                f"✅ [ALERT] Сетевые ошибки на сайте {site} устранены",
-                "",
-                f"Страницы ({len(recovered_network)}):"
-            ]
-            parts.extend(f"- {url_ok}" for url_ok in recovered_network)
-            parts.append("")
-            parts.append(f"Время проверки: {timestamp}")
-            send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            for url_ok in recovered_network:
-                key_del = _state_key(site, url_ok, "network")
-                if key_del in state:
-                    del state[key_del]
-
-        # Proxy recovery confirms the proxy path is available; it does not assert the site is healthy.
-        if recovered_proxy:
-            parts = [
-                "✅ [ALERT] Сбой прокси больше не наблюдается",
-                f"Сайт: {site} (доступность сайта проверяется отдельно)",
-                "",
-                f"Запросы ({len(recovered_proxy)}):"
-            ]
-            parts.extend(f"- {url_ok}" for url_ok in recovered_proxy)
-            parts.append("")
-            parts.append(f"Время проверки: {timestamp}")
-            send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            for url_ok in recovered_proxy:
-                key_del = _state_key(site, url_ok, "proxy")
-                if key_del in state:
-                    del state[key_del]
-
-        # Content error recoveries
-        if recovered_content:
-            if len(prev_active_content) > 5 and len(recovered_content) > 5:
-                parts = [
-                    "✅ [ALERT] Проблемы контента устранены",
-                    f"Сайт: {site}",
-                    f"{len(recovered_content)} страниц больше не содержат запрещённый текст",
-                    f"Время проверки: {timestamp}"
-                ]
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            else:
-                for url_ok in recovered_content:
-                    parts = [
-                        "✅ [ALERT] Проблема контента устранена",
-                        f"Сайт: {site}",
-                        f"Страница: {url_ok}",
-                        f"Время проверки: {timestamp}"
-                    ]
-                    send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-            for url_ok in recovered_content:
-                key_del = _state_key(site, url_ok, "content_error")
-                if key_del in state:
-                    del state[key_del]
-
-        # Helper to update page state (without immediate send). We accumulate pages that hit threshold this run.
-        triggered_5xx: List[Tuple[str, str, int, str]] = []  # (url, code_label, step, first_seen)
-        triggered_404: List[Tuple[str, int, str]] = []  # (url, step, first_seen)
-        triggered_timeout: List[Tuple[str, int, str]] = []  # (url, step, first_seen)
-        triggered_network: List[Tuple[str, int, str]] = []  # (url, step, first_seen)
-        triggered_proxy: List[Tuple[str, int, str]] = []  # (url, step, first_seen)
-        triggered_content: List[Tuple[str, str, int, str]] = []  # (url, note, step, first_seen)
-
-        def update_page_error(url: str, error_type: str, code_label: Optional[str] = None):
-            k = _state_key(site, url, error_type)
-            stp = state.get(k, {"active": False, "consecutive_runs": 0, "first_seen": timestamp, "last_notified_step": 0})
-            stp["consecutive_runs"] = int(stp.get("consecutive_runs", 0)) + 1
-            stp["active"] = True
-            stp["last_status_code"] = code_label
-            notify, step = should_notify(stp["consecutive_runs"], int(stp.get("last_notified_step", 0)))
-            if notify:
-                if error_type == "http_5xx":
-                    triggered_5xx.append((url, code_label or "5xx", step, stp.get('first_seen', timestamp)))
-                elif error_type == "http_404":
-                    triggered_404.append((url, step, stp.get('first_seen', timestamp)))
-                elif error_type == "timeout":
-                    triggered_timeout.append((url, step, stp.get('first_seen', timestamp)))
-                elif error_type == "network":
-                    triggered_network.append((url, step, stp.get('first_seen', timestamp)))
-                elif error_type == "proxy":
-                    triggered_proxy.append((url, step, stp.get('first_seen', timestamp)))
-                elif error_type == "content_error":
-                    triggered_content.append((url, code_label or "CONTENT_ERROR", step, stp.get('first_seen', timestamp)))
-                stp["last_notified_step"] = step
-            state[k] = stp
-
-        # Update per-page errors (per-URL accounting)
-        for u, code in pages_5xx:
-            update_page_error(u, "http_5xx", code_label=str(code))
-        for u in pages_404:
-            update_page_error(u, "http_404")
-        for u in pages_timeout:
-            update_page_error(u, "timeout")
-        for u in pages_network:
-            update_page_error(u, "network")
-        for u in pages_proxy:
-            update_page_error(u, "proxy")
-        for (u, note) in pages_content:
-            update_page_error(u, "content_error", code_label=note)
-
-        # Group-level summaries when count > 5 or all pages affected (built on per-URL states)
-        num_5xx = len(pages_5xx)
-        num_404 = len(pages_404)
-        total_site_pages = len(urls)
-        all_5xx = (num_5xx == total_site_pages and total_site_pages > 0)
-        all_404 = (num_404 == total_site_pages and total_site_pages > 0)
-
-        # Trigger group messages only if any page just hit a threshold this run
-        def any_page_hit_threshold(pages: List[str], error_type: str) -> bool:
-            for url in pages:
-                k = _state_key(site, url, error_type)
-                stl = state.get(k)
-                if not stl:
-                    continue
-                last_step = int(stl.get("last_notified_step", 0))
-                consec = int(stl.get("consecutive_runs", 0))
-                want, _ = should_notify(consec, last_step)
-                if want:
-                    return True
-            return False
-
-        # 5xx group messages
-        if num_5xx > 5 or all_5xx:
-            if triggered_5xx:
-                if all_5xx:
-                    parts = [
-                        f"[CRITICAL] Сайт {site} недоступен",
-                        "Все страницы вернули ошибку 5хх",
-                        f"Время проверки: {timestamp}"
-                    ]
-                else:
-                    parts = [
-                        "❌ [ALERT] Ошибка доступа к страницам",
-                        f"Сайт: {site}",
-                        f"{num_5xx} страниц сайта вернули ошибку 5хх",
-                        f"Время проверки: {timestamp}"
-                    ]
-                append_page_list(parts, [u for u, _code in pages_5xx])
-                rep_steps = [s for (_u, _c, s, _fs) in triggered_5xx if s in (4, 12, 50)]
-                if rep_steps:
-                    stepv = rep_steps[0]
-                    parts.append(f"Повторный прогон ошибки: {stepv} (ошибка все еще актуальна)")
-                    if stepv in (12, 50):
-                        firsts = [fs for (_u, _c, s, fs) in triggered_5xx if s == stepv and fs]
-                        first_seen_val = firsts[0] if firsts else timestamp
-                        parts.insert(2, f"Время первой фиксации ошибки: {first_seen_val}")
-                        parts.insert(3, f"Сколько прогонов подряд падает: {stepv}")
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-        elif 0 < num_5xx <= 5:
-            if triggered_5xx:
-                # Send one message per page as per spec
-                for (url, code_label, step, first_seen_val) in triggered_5xx:
-                    parts = [
-                        "❌ [ALERT] Ошибка доступа к страницам",
-                        f"Сайт: {site}",
-                        f"Страница: {url}",
-                        f"Тип ошибки: {code_label}",
-                        f"Время проверки: {timestamp}"
-                    ]
-                    if step in (4, 12, 50):
-                        parts.append(f"Повторный прогон ошибки: {step} (ошибка все еще актуальна)")
-                        if step in (12, 50):
-                            parts.insert(2, f"Время первой фиксации ошибки: {first_seen_val}")
-                            parts.insert(3, f"Сколько прогонов подряд падает: {step}")
-                    send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-
-        # 404 group messages
-        if num_404 > 5 or all_404:
-            if triggered_404:
-                if all_404:
-                    parts = [
-                        "[CRITICAL] Ошибка доступа ко всем страницам на лендинге",
-                        f"Все страницы сайта {site} вернули ошибку 404",
-                        f"Время проверки: {timestamp}"
-                    ]
-                else:
-                    parts = [
-                        "❌ [ALERT] Ошибка доступа к страницам",
-                        f"Сайт: {site}",
-                        f"{num_404} страниц сайта вернули ошибку 404",
-                        f"Время проверки: {timestamp}"
-                    ]
-                append_page_list(parts, pages_404)
-                rep_steps = [s for (_u, s, _fs) in triggered_404 if s in (4, 12, 50)]
-                if rep_steps:
-                    stepv = rep_steps[0]
-                    parts.append(f"Повторный прогон ошибки: {stepv} (ошибка все еще актуальна)")
-                    if stepv in (12, 50):
-                        firsts = [fs for (_u, s, fs) in triggered_404 if s == stepv and fs]
-                        first_seen_val = firsts[0] if firsts else timestamp
-                        parts.insert(2, f"Время первой фиксации ошибки: {first_seen_val}")
-                        parts.insert(3, f"Сколько прогонов подряд падает: {stepv}")
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-        elif 0 < num_404 <= 5:
-            if triggered_404:
-                for (url, step, first_seen_val) in triggered_404:
-                    parts = [
-                        "❌ [ALERT] Ошибка доступа к страницам",
-                        f"Сайт: {site}",
-                        f"Страница: {url}",
-                        "Тип ошибки: 404",
-                        f"Время проверки: {timestamp}"
-                    ]
-                    if step in (4, 12, 50):
-                        parts.append(f"Повторный прогон ошибки: {step} (ошибка все еще актуальна)")
-                        if step in (12, 50):
-                            parts.insert(2, f"Время первой фиксации ошибки: {first_seen_val}")
-                            parts.insert(3, f"Сколько прогонов подряд падает: {step}")
-                    send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-
-        # Content errors grouped / per page
-        num_content = len(pages_content)
-        if num_content > 5:
-            if triggered_content:
-                parts = [
-                    "❌ [ALERT] Ошибка контента на страницах",
-                    f"Сайт: {site}",
-                    f"{num_content} страниц содержат запрещённый текст",
-                    f"Время проверки: {timestamp}"
-                ]
-                rep_steps = [s for (_u, _note, s, _fs) in triggered_content if s in (4, 12, 50)]
-                if rep_steps:
-                    stepv = rep_steps[0]
-                    parts.append(f"Повторный прогон ошибки: {stepv} (ошибка все еще актуальна)")
-                send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-        elif 0 < num_content <= 5:
-            if triggered_content:
-                for (url, note, step, first_seen_val) in triggered_content:
-                    parts = [
-                        "❌ [ALERT] Ошибка контента на странице",
-                        f"Сайт: {site}",
-                        f"Страница: {url}",
-                        "Детали: Контент сайта недоступен",
-                        f"Время проверки: {timestamp}"
-                    ]
-                    if step in (4, 12, 50):
-                        parts.append(f"Повторный прогон ошибки: {step} (ошибка все еще актуальна)")
-                        if step in (12, 50):
-                            parts.insert(2, f"Время первой фиксации ошибки: {first_seen_val}")
-                            parts.insert(3, f"Сколько прогонов подряд падает: {step}")
-                    send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-        # Timeouts grouped
-        if triggered_timeout:
-            parts = [
-                f"❌ [ALERT] Ошибки на сайте {site}",
-                "",
-                f"Таймауты ({len(triggered_timeout)}):"
-            ]
-            for (url, _step, _fs) in triggered_timeout:
-                parts.append(f"- {url}")
-            rep_steps = [s for (_u, s, _fs) in triggered_timeout if s in (4, 12, 50)]
-            if rep_steps:
-                stepv = rep_steps[0]
-                parts.append("")
-                parts.append(f"Повторный прогон ошибки: {stepv} (ошибка все еще актуальна)")
-                if stepv in (12, 50):
-                    firsts = [fs for (_u, s, fs) in triggered_timeout if s == stepv and fs]
-                    first_seen_val = firsts[0] if firsts else timestamp
-                    parts.insert(2, f"Время первой фиксации ошибки: {first_seen_val}")
-                    parts.insert(3, f"Сколько прогонов подряд падает: {stepv}")
-            parts.append("")
-            parts.append(f"Время проверки: {timestamp}")
-            send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-
-        # Network errors grouped to avoid one Telegram message per URL
-        if triggered_network:
-            parts = [
-                f"❌ [ALERT] Сетевые ошибки на сайте {site}",
-                "",
-                f"Страницы ({len(triggered_network)}):"
-            ]
-            for (url, _step, _fs) in triggered_network:
-                parts.append(f"- {url}")
-            rep_steps = [s for (_u, s, _fs) in triggered_network if s in (4, 12, 50)]
-            if rep_steps:
-                stepv = rep_steps[0]
-                parts.append("")
-                parts.append(f"Повторный прогон ошибки: {stepv} (ошибка все еще актуальна)")
-                if stepv in (12, 50):
-                    firsts = [fs for (_u, s, fs) in triggered_network if s == stepv and fs]
-                    first_seen_val = firsts[0] if firsts else timestamp
-                    parts.insert(2, f"Время первой фиксации ошибки: {first_seen_val}")
-                    parts.insert(3, f"Сколько прогонов подряд падает: {stepv}")
-            parts.append("")
-            parts.append(f"Время проверки: {timestamp}")
-            send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-
-        if triggered_proxy:
-            parts = [
-                f"❌ [ALERT] Сбой прокси: доступность сайта {site} не подтверждена",
-                "",
-                f"Запросы ({len(triggered_proxy)}):"
-            ]
-            for (url, _step, _first_seen) in triggered_proxy:
-                parts.append(f"- {url}")
-            repeat_steps = [step for (_url, step, _first_seen) in triggered_proxy if step in (4, 12, 50)]
-            if repeat_steps:
-                step = repeat_steps[0]
-                parts.append("")
-                parts.append(f"Повторный прогон ошибки: {step} (ошибка все еще актуальна)")
-            parts.append("")
-            parts.append(f"Время проверки: {timestamp}")
-            send_telegram_message(cfg["bot_token"], cfg["chat_id"], "\n".join(parts))
-
-    # Save alert state (after all updates and notifications)
+            for detail, repeat in events:
+                send(title, detail, repeat)
+    if recovered:
+        send("✅ [ALERT] Страницы восстановлены", f"Страниц: {len(recovered)}", listing(recovered))
     save_alert_state(cfg.get("alert_state_file", ""), state)
 
-    num_ok = sum(
-        1
-        for (_u, _h, status, _ms, _e, content_error, _cn) in results
-        if (status is not None and 200 <= status < 400 and not content_error)
-    )
-    # неуспехи учитываем только для 404 и 5xx (как по условиям алертов)
-    num_failed = sum(
-        1
-        for (_u, _h, status, _ms, _e, _ce, _cn) in results
-        if (status == 404) or (status is not None and 500 <= status < 600)
-    )
-    error_counts = {
-        "404": len(errors_404),
-        "5xx": len(errors_5xx),
-        "timeout": len(errors_timeout),
-        "network": len(errors_network),
-        "proxy": len(errors_proxy),
-        "content": len(errors_content),
-        "other": len(errors_other),
-    }
-    failed_urls = (
-        [(u, "404") for u in errors_404]
-        + [(u, f"5xx ({code})") for u, code in errors_5xx]
-        + [(u, "timeout") for u in errors_timeout]
-        + [(u, "network") for u in errors_network]
-        + [(u, "proxy") for u in errors_proxy]
-        + [(u, "content") for u, _note in errors_content]
-        + [(u, f"HTTP {code}") for u, code in errors_other]
-    )
-    logger.info(
-        "RESULT site=%s checked=%d ok=%d failed=%d 404=%d 5xx=%d timeout=%d network=%d proxy=%d content=%d other=%d ssl=%s",
-        site,
-        len(results),
-        num_ok,
-        len(results) - num_ok,
-        error_counts["404"],
-        error_counts["5xx"],
-        error_counts["timeout"],
-        error_counts["network"],
-        error_counts["proxy"],
-        error_counts["content"],
-        error_counts["other"],
-        "error" if ssl_invalid_flag else "ok",
-    )
-    error_details = {
-        u: err
-        for (u, _h, status, _ms, err, _content_error, _content_note) in results
-        if status is None and err
-    }
-    for failed_url, error_kind in failed_urls:
-        detail = error_details.get(failed_url, "")
-        if detail:
-            if error_kind == "proxy":
-                detail = f"PROXY_FAILURE: site availability is unconfirmed. {detail}"
-            logger.error(
-                "PAGE_ERROR site=%s type=%s url=%s detail=%s",
-                site,
-                error_kind,
-                failed_url,
-                detail,
-            )
-        else:
-            logger.error("PAGE_ERROR site=%s type=%s url=%s", site, error_kind, failed_url)
 
-    return {
-        "num_pages": len(results),
-        "num_ok": num_ok,
-        "num_failed": num_failed,
-        "ssl_invalid": ssl_invalid_flag,
-        "error_counts": error_counts,
-    }
+def run_for_site(site, urls, cfg, gc, ws):
+    timestamp = now_local_str(cfg["timezone"])
+    groups = certificate_groups(site, urls, cfg)
+    probe_groups(groups, cfg)
+    pages = []
+    for url in urls:
+        try:
+            page = check_page(url, site, cfg)
+        except Exception as exc:
+            logger.error("CHECK_INCOMPLETE case_id=%s error=%s", case_id(url), type(exc).__name__)
+            continue
+        pages.append(page)
+        record(cfg, "page", page_record(page, cfg))
+
+    rows, ssl_results = [], []
+    counts = Counter()
+    unmapped = []
+    for page in pages:
+        result = page.result
+        verdict, facts = result.verdict, result.facts
+        if verdict.ok:
+            continue
+        kind = verdict.kind
+        counts[{"http_404": "404", "http_5xx": "5xx", "content_error": "content"}.get(kind, kind)] += 1
+        if kind == "tls" and not any(urlsplit(page.url).hostname in g.hosts for g in groups):
+            unmapped.append(page)
+        rows.append([timestamp, site, display_url(page.url), str(facts.status or ""),
+                     f"{facts.elapsed_ms:.0f}", f"{facts.elapsed_ms/1000:.3f}",
+                     SHEET_RESULTS[kind], verdict.reason])
+        logger.error("PAGE_ERROR site=%s type=%s url=%s detail=%s",
+                     site, kind, display_url(page.url), verdict.reason)
+
+    # An HTTP entry can redirect to HTTPS even if no HTTPS host was listed.
+    if unmapped:
+        groups.append(CertificateGroup(site if not groups else "redirect-tls",
+                                       {urlsplit(p.url).hostname for p in unmapped},
+                                       None, reason="no_https_entry"))
+    for group in groups:
+        failures = [p for p in pages if p.result.verdict.kind == "tls"
+                    and urlsplit(p.url).hostname in group.hosts]
+        ssl_results.append((group, failures))
+        record(cfg, "ssl", {"site": site, "group": group.name, "probe": group.status,
+                            "host": group.representative, "reason": group.reason,
+                            "failed_pages": len(failures)})
+        if group.status == "tls":
+            rows.append([timestamp, site, group.representative, "", "", "",
+                         "SERT_INVALID", group.reason])
+
+    if cfg["alerts_enabled"]:
+        notify_site(site, cfg, timestamp, ssl_results, pages)
+    if ws is not None:
+        try:
+            append_rows(ws, rows)
+        except Exception as exc:
+            logger.error("Sheets write failed: %s", type(exc).__name__)
+            cfg["report_error"] = True
+
+    failed = sum(counts.values())
+    ssl_errors = sum(g.status == "tls" or bool(failures) for g, failures in ssl_results)
+    missing_ssl = sum(g.status in {"skipped", "unavailable"} for g in groups)
+    summary = dict(num_pages=len(pages), num_ok=len(pages)-failed, num_failed=failed,
+                   ssl_invalid=bool(ssl_errors), ssl_errors=ssl_errors, ssl_missing=missing_ssl,
+                   error_counts=dict(counts))
+    logger.info("RESULT site=%s checked=%d ok=%d failed=%d ssl=%d ssl_missing=%d",
+                site, len(pages), summary["num_ok"], failed, ssl_errors, missing_ssl)
+    return summary
+
+
+def update_stats(cfg, total, success, incomplete):
+    if not cfg.get("stats_file"):
+        return
+    path = Path(cfg["stats_file"])
+    day = sheet_name_for_today(cfg["timezone"])
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    entry = data.setdefault(day, {})
+    increments = {"runs": 1, "success": int(success), "failure": int(not success),
+                  "total_pages": total["num_pages"], "failed_pages": total["num_failed"],
+                  "ssl_issues_sites": total["ssl_sites"], "ssl_issues_groups": total["ssl_errors"],
+                  "incomplete_runs": int(incomplete), "redirect_errors": total["redirect"],
+                  "unconfirmed_routes": total["rule_issues"], "ssl_unchecked": total["ssl_missing"]}
+    if "failure" not in entry:
+        entry["failure"] = entry.get("fail", 0)
+    for name, value in increments.items():
+        entry[name] = int(entry.get(name, 0)) + value
+    entry["last_timestamp"] = now_local_str(cfg["timezone"])
+    entry["summary"] = f"Сводка: успешно {entry['success']}, неуспешно {entry['failure']}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    logger.info("Stats updated for %s: %s", day, entry["summary"])
 
 
 def main():
     cfg = load_config()
-
-    if not cfg["urls_file"]:
-        logger.error("URLS_FILE is not set in .env")
-        return
-
+    started = time.perf_counter()
+    total = Counter()
+    urls = []
     try:
-        urls = read_url_list(cfg["urls_file"], cfg["url_column_name"])
-    except Exception as e:
-        logger.exception("Failed to read URL list: %s", e)
-        return
-
-    if not urls:
-        logger.warning("No URLs to check")
-        return
-
-    groups = group_urls_by_site(urls)
-    # Ensure alert state file exists or create empty
-    if cfg.get("alert_state_file"):
-        st_path = Path(cfg["alert_state_file"]).expanduser()
-        if st_path.parent and not st_path.parent.exists():
-            st_path.parent.mkdir(parents=True, exist_ok=True)
-        if not st_path.exists():
-            save_alert_state(str(st_path), {})
+        if cfg.get("results_file"):
+            output = Path(cfg["results_file"])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text("", encoding="utf-8")
+    except OSError as exc:
+        logger.error("Results file unavailable: %s", type(exc).__name__)
+        cfg.update(results_file="", report_error=True)
+    try:
+        urls = list(dict.fromkeys(read_url_list(cfg["urls_file"], cfg["url_column_name"])))
+    except Exception as exc:
+        logger.error("URL registry unavailable: %s", type(exc).__name__)
+    try:
+        load_policy(cfg)
+    except (ValueError, OSError, TypeError) as exc:
+        logger.error("Invalid policy: %s", type(exc).__name__)
+        cfg.update(routes={}, ssl_groups={}, rule_issues=["invalid policy"], policy_invalid=True)
+    for issue in cfg.get("rule_issues", []):
+        logger.warning("UNCONFIRMED_ROUTE %s", issue)
+    total["rule_issues"] = len(cfg.get("rule_issues", []))
+    for url in cfg.get("routes", {}).keys() - set(urls):
+        total["rule_issues"] += 1
+        logger.warning("UNCONFIRMED_ROUTE missing_source case_id=%s", case_id(url))
+    groups = group_urls_by_site([u for u in urls if public_url(u)])
+    for site in cfg.get("ssl_groups", {}).keys() - groups.keys():
+        total["ssl_missing"] += len(cfg["ssl_groups"][site])
+        logger.warning("SSL_SKIPPED site=%s reason=site_absent", site)
     logger.info("Loaded %d URLs across %d sites", len(urls), len(groups))
+    if not urls:
+        logger.error("INCOMPLETE: no URLs to check")
 
-    gc = None
-    ws = None
-    if cfg["spreadsheet_id"] and cfg["gsa_json"] and os.path.exists(cfg["gsa_json"]):
+    gc = ws = None
+    if urls and cfg["spreadsheet_id"] and cfg["gsa_json"]:
         try:
             gc = get_gspread_client(cfg["gsa_json"])
-            sheet_title = "Лист 1"
-            ws = ensure_worksheet(gc, cfg["spreadsheet_id"], sheet_title)
-        except Exception as e:
-            logger.exception("Failed to init Google Sheets client: %s", e)
-            gc = None
-            ws = None
-    else:
-        logger.warning("Google Sheets not configured or credentials missing")
+            ws = ensure_worksheet(gc, cfg["spreadsheet_id"], "Лист 1")
+        except Exception as exc:
+            logger.error("Sheets initialization failed: %s", type(exc).__name__)
+            cfg["report_error"] = True
 
-    total_pages = 0
-    total_ok = 0
-    total_failed_pages = 0
-    ssl_issues_sites = 0
-    total_error_counts = {
-        "404": 0,
-        "5xx": 0,
-        "timeout": 0,
-        "network": 0,
-        "proxy": 0,
-        "content": 0,
-        "other": 0,
-    }
-    run_start = time.perf_counter()
     for site, site_urls in groups.items():
-        logger.info("Checking site: %s (%d pages)", site, len(site_urls))
         try:
             result = run_for_site(site, site_urls, cfg, gc, ws)
-            if isinstance(result, dict):
-                total_pages += int(result.get("num_pages", 0))
-                total_ok += int(result.get("num_ok", 0))
-                total_failed_pages += int(result.get("num_failed", 0))
-                ssl_issues_sites += 1 if result.get("ssl_invalid") else 0
-                for error_kind, count in result.get("error_counts", {}).items():
-                    if error_kind in total_error_counts:
-                        total_error_counts[error_kind] += int(count)
-        except Exception as e:
-            logger.exception("Unexpected error while processing site %s: %s", site, e)
+            for name in ("num_pages", "num_ok", "num_failed", "ssl_errors", "ssl_missing"):
+                total[name] += result[name]
+            total["ssl_sites"] += int(result["ssl_invalid"])
+            total.update(result["error_counts"])
+        except Exception as exc:
+            logger.error("INCOMPLETE site=%s error=%s", site, type(exc).__name__)
 
+    total["rule_issues"] += cfg.get("lost_routes", 0)
+    incomplete = bool(not urls or total["num_pages"] != len(urls) or total["ssl_missing"]
+                      or total["rule_issues"] or cfg.get("report_error"))
+    success = not (incomplete or total["num_failed"] or total["ssl_sites"])
     logger.info(
-        "RUN SUMMARY checked=%d ok=%d failed=%d 404=%d 5xx=%d timeout=%d network=%d proxy=%d content=%d other=%d ssl_sites=%d",
-        total_pages,
-        total_ok,
-        max(0, total_pages - total_ok),
-        total_error_counts["404"],
-        total_error_counts["5xx"],
-        total_error_counts["timeout"],
-        total_error_counts["network"],
-        total_error_counts["proxy"],
-        total_error_counts["content"],
-        total_error_counts["other"],
-        ssl_issues_sites,
-    )
-
-    # Success after whole run if no errors (controlled only by SUCCESS_ALERTS_ENABLED)
-    if cfg.get("success_alerts_enabled", True):
-        if total_pages > 0 and total_ok == total_pages:
-            run_timestamp = now_local_str(cfg["timezone"])
-            duration = time.perf_counter() - run_start
-            ok_msg = (
-                f"✅ Проверка пройдена\n"
-                f"Проверено ссылок: {total_pages}\n"
-                f"Время проверки: {run_timestamp}\n"
-                f"Длительность: {format_duration(duration)}"
-            )
-            send_telegram_message(cfg["bot_token"], cfg["chat_id"], ok_msg)
-
-    # Write stats.json if configured (aggregate per day, do not overwrite)
-    if cfg.get("stats_file"):
-        run_timestamp = now_local_str(cfg["timezone"])
-        # A run is successful if ALL pages are OK (same rule as for success Telegram) and no SSL issues
-        success_run = 1 if (int(total_pages) > 0 and int(total_ok) == int(total_pages) and int(ssl_issues_sites) == 0) else 0
-        failure_run = 1 - success_run
-        run_date = datetime.now(ZoneInfo(cfg["timezone"]))\
-            .strftime("%Y-%m-%d")
-        try:
-            stats_path = Path(cfg["stats_file"])
-            if stats_path.parent and not stats_path.parent.exists():
-                stats_path.parent.mkdir(parents=True, exist_ok=True)
-            # Load existing stats (aggregate per date)
-            if stats_path.exists():
-                try:
-                    with open(stats_path, "r", encoding="utf-8") as f:
-                        stats_obj = json.load(f)
-                except Exception:
-                    stats_obj = {}
-            else:
-                stats_obj = {}
-
-            if not isinstance(stats_obj, dict):
-                stats_obj = {}
-
-            entry = stats_obj.get(run_date, {}) if isinstance(stats_obj.get(run_date, {}), dict) else {}
-            # Aggregate runs per day
-            entry_success = int(entry.get("success", 0)) + success_run
-            entry_failure = int(entry.get("failure", 0)) + failure_run
-            entry_total_pages = int(entry.get("total_pages", 0)) + int(total_pages)
-            # Count failed pages in this run as total_pages - total_ok (includes timeouts/network/non-OK)
-            failed_pages_this_run = max(0, int(total_pages) - int(total_ok))
-            entry_failed_pages = int(entry.get("failed_pages", 0)) + failed_pages_this_run
-            entry_ssl_issues_sites = int(entry.get("ssl_issues_sites", 0)) + int(ssl_issues_sites)
-            entry_runs = int(entry.get("runs", 0)) + 1
-
-            entry.update({
-                "summary": f"Сводка: успешно {entry_success}, неуспешно {entry_failure}",
-                "success": entry_success,
-                "failure": entry_failure,
-                "total_pages": entry_total_pages,
-                "failed_pages": entry_failed_pages,
-                "ssl_issues_sites": entry_ssl_issues_sites,
-                "runs": entry_runs,
-                "last_timestamp": run_timestamp
-            })
-
-            stats_obj[run_date] = entry
-
-            with open(stats_path, "w", encoding="utf-8") as f:
-                json.dump(stats_obj, f, ensure_ascii=False, indent=2)
-            logger.info("Stats updated for %s in %s: %s", run_date, stats_path, entry["summary"])
-        except Exception as e:
-            logger.error("Failed to write stats file %s: %s", cfg["stats_file"], e)
+        "RUN SUMMARY checked=%d ok=%d failed=%d 404=%d 5xx=%d timeout=%d network=%d "
+        "proxy=%d content=%d other=%d ssl_sites=%d tls=%d redirect=%d expected=%d "
+        "ssl_unchecked=%d unconfirmed_routes=%d incomplete=%s success=%s",
+        total["num_pages"], total["num_ok"], total["num_failed"], total["404"], total["5xx"],
+        total["timeout"], total["network"], total["proxy"], total["content"], total["other"],
+        total["ssl_sites"], total["tls"], total["redirect"], len(urls), total["ssl_missing"],
+        total["rule_issues"], incomplete, success)
+    if cfg.get("results_file"):
+        record(cfg, "summary", {"expected": len(urls), "checked": total["num_pages"],
+                                "ok": total["num_ok"], "failed": total["num_failed"],
+                                "ssl_errors": total["ssl_errors"], "ssl_missing": total["ssl_missing"],
+                                "unconfirmed_routes": total["rule_issues"],
+                                "success": success, "incomplete": incomplete})
+    update_stats(cfg, total, success, incomplete)
+    if success and cfg.get("success_alerts_enabled"):
+        send_telegram_message(
+            cfg["bot_token"], cfg["chat_id"],
+            f"✅ Проверка пройдена\nПроверено ссылок: {len(urls)}\n"
+            f"Время проверки: {now_local_str(cfg['timezone'])}\n"
+            f"Длительность: {format_duration(time.perf_counter() - started)}")
+    return success
 
 
 if __name__ == "__main__":
+    os.makedirs(LOGS_DIR, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[logging.FileHandler(os.path.join(LOGS_DIR, "availability.log"), encoding="utf-8"),
+                  logging.StreamHandler()])
     main()
-
