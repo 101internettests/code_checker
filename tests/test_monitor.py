@@ -31,6 +31,19 @@ def response(url, code, location=None):
     return r
 
 
+class RetiredLandingTests(unittest.TestCase):
+    def test_registry_excludes_only_retired_hosts_and_subdomains(self):
+        from unittest.mock import patch
+        keep = ["https://beeline-home-online.ru/", "https://beeline-internet.online/",
+                "https://other-rt-internet.online/", "https://rt-internet.online.example.org/",
+                "https://example.org/rt-internet.online", "https://rtk-home.ru/"]
+        removed = [f"https://{prefix}{host}/moskva?city=1" for host in monitor.RETIRED_HOSTS
+                   for prefix in ("", "region.", "www.city.")]
+        removed.append("http://RTK-INTERNET.ONLINE.:8080/test")
+        with patch.object(monitor.pd, "read_excel", return_value=monitor.pd.DataFrame({"url": keep + removed})):
+            self.assertEqual(monitor.read_url_list(__file__, "URL"), keep)
+
+
 class PolicyTests(unittest.TestCase):
     def test_status_and_content(self):
         for status, kind in [(200, "ok"), (201, "other"), (204, "other"), (206, "other"),

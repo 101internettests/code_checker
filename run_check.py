@@ -408,6 +408,25 @@ def send_telegram_message(
 
 
 # --------------- Core Logic ---------------
+# Removed from monitoring even if the external Jenkins workbook is stale.
+RETIRED_HOSTS = frozenset({
+    "beeline-home.online",
+    "beelline-internet.ru",
+    "internet-mts-home.online",
+    "rt-internet.online",
+    "rtk-home-internet.ru",
+    "rtk-internet.online",
+})
+
+
+def retired_landing(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False  # Malformed URLs must remain visible in the existing diagnostics.
+    return any(host == root or host.endswith("." + root) for root in RETIRED_HOSTS)
+
+
 def read_url_list(file_path: str, url_column_name: str) -> List[str]:
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"URLS file not found: {file_path}")
@@ -418,7 +437,9 @@ def read_url_list(file_path: str, url_column_name: str) -> List[str]:
         # Fallback to first column
         col = df.columns[0]
     urls = [str(u).strip() for u in df[col].dropna().tolist() if str(u).strip()]
-    return urls
+    active = [url for url in urls if not retired_landing(url)]
+    logger.info("Excluded retired landing URLs: %d", len(urls) - len(active))
+    return active
 
 
 def group_urls_by_site(urls: List[str]) -> Dict[str, List[str]]:
