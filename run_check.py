@@ -24,7 +24,7 @@ import tldextract
 from dotenv import load_dotenv
 
 
-from landing_policy import Hop, ResponseFacts, Verdict, evaluate, parse_rules, public_url
+from landing_policy import Hop, ResponseFacts, Verdict, detect_version, evaluate, parse_rules, public_url
 
 # Use the package's bundled suffix list; grouping must not make network requests.
 extract_domain = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
@@ -306,8 +306,10 @@ def request_with_timing(url, timeout, verify_ssl=True, proxies=None) -> Response
         return ResponseFacts(url, None, None, elapsed, error, verified=verify_ssl)
     history = tuple(Hop(r.status_code, r.url, urljoin(r.url, r.headers["Location"]))
                     for r in response.history)
+    body = response.text
+    version = detect_version(body, response.headers)
     return ResponseFacts(url, response.url, response.status_code, elapsed, error,
-                         response.text[:8192], history, verify_ssl)
+                         body[:8192], history, verify_ssl, version)
 
 
 # --------------- Telegram ---------------
@@ -464,10 +466,24 @@ class Page:
     url: str
     attempts: tuple
     selected: int
+    comparison: str = ""
 
     @property
     def result(self):
         return self.attempts[self.selected]
+
+
+WP_ATTEMPTS = 8
+
+
+def same_page(url, final_url):
+    """Allow HTTPS upgrades and a canonical trailing slash, never a different city."""
+    if not final_url:
+        return False
+    src, dst = urlsplit(url), urlsplit(final_url)
+    return (src.netloc == dst.netloc and src.query == dst.query
+            and src.path.rstrip("/") == dst.path.rstrip("/")
+            and (src.scheme == dst.scheme or (src.scheme, dst.scheme) == ("http", "https")))
 
 
 def check_page(url, site, cfg):
@@ -484,14 +500,41 @@ def check_page(url, site, cfg):
         facts = request_with_timing(url, cfg["timeout_seconds"], verify_ssl=True, proxies=proxy)
         return Attempt(path, facts, evaluate(facts, rule, cfg.get("content_error_substrings", [])))
 
+    def next_missing(item):
+        return (item.facts.version == "Next" and item.verdict.kind == "http_404"
+                and not rule and same_page(url, item.facts.final_url))
+
+    def compare_wordpress(attempts, index):
+        # requests.get creates a clean session on every call. Check the exact URL,
+        # never the homepage, and do not count a different page as confirmation.
+        for _ in range(WP_ATTEMPTS):
+            current = attempt(index)
+            attempts.append(current)
+            f = current.facts
+            if current.verdict.kind not in {"ok", "http_404"}:
+                break  # TLS, HTTP 5xx, content and transport errors stay visible.
+            if f.version == "WordPress" and same_page(url, f.final_url):
+                comparison = "next_404_wp_200" if current.verdict.ok else "both_404"
+                return Page(url, tuple(attempts), len(attempts) - 1, comparison)
+        else:
+            return Page(url, tuple(attempts), len(attempts) - 1, "wp_unconfirmed")
+        return Page(url, tuple(attempts), len(attempts) - 1)
+
     first = attempt(primary)
+    if next_missing(first):
+        return compare_wordpress([first], primary)
     fallback = 0 if direct else 1
-    if (first.verdict.ok or bypass or not cfg.get("proxy_fallback_enabled")
-            or fallback >= len(proxies)):
+    if first.verdict.ok or bypass or not cfg.get("proxy_fallback_enabled") or fallback >= len(proxies):
         return Page(url, (first,), 0)
     second = attempt(fallback)
-    # A proxy failure cannot disprove the original failure. A TLS failure is sticky.
-    keep_first = first.verdict.kind == "tls" or second.verdict.kind == "proxy"
+    # A different version cannot disprove a WordPress 404.
+    if first.verdict.kind == "http_404" and first.facts.version == "WordPress" and second.facts.version == "Next":
+        comparison = "both_404" if next_missing(second) else ""
+        if second.verdict.ok or comparison:
+            return Page(url, (first, second), 0, comparison)
+    if next_missing(second) and first.verdict.kind in {"network", "timeout", "proxy"}:
+        return compare_wordpress([first, second], fallback)
+    keep_first = first.verdict.kind == "tls" or second.verdict.kind == "proxy" or next_missing(second)
     if second.verdict.kind in {"network", "timeout"} and first.verdict.kind != "proxy":
         keep_first = True
     return Page(url, (first, second), 0 if keep_first else 1)
@@ -520,14 +563,16 @@ def page_record(page, cfg):
     for attempt in page.attempts:
         f = attempt.facts
         attempts.append({
-            "path": attempt.path, "ms": round(f.elapsed_ms), "status": f.status,
+            "path": attempt.path, "version": f.version, "ms": round(f.elapsed_ms), "status": f.status,
             "final_url": display_url(f.final_url), "result": attempt.verdict.kind,
             "reason": attempt.verdict.reason,
             "history": [{"code": h.code, "from": display_url(h.source),
                          "to": display_url(h.target)} for h in f.history],
         })
     return {"case_id": case_id(page.url), "url": display_url(page.url), "expected": expected,
-            "attempts": attempts, "selected": page.selected, "result": page.result.verdict.kind}
+            "attempts": attempts, "selected": page.selected, "version": page.result.facts.version,
+            "comparison": page.comparison or None,
+            "result": page.comparison if page.comparison == "wp_unconfirmed" else page.result.verdict.kind}
 
 
 def record(cfg, stage, data):
@@ -676,7 +721,7 @@ def notify_site(site, cfg, timestamp, groups, pages):
                      f"Страниц с ошибкой TLS: {len(failures)}",
                      listing([display_url(p.url) for p in failures]))
         elif old.get("active") and group.status == "ok":
-            confirmed = {case_id(p.url) for p in pages if p.result.verdict.ok
+            confirmed = {case_id(p.url) for p in pages if p.result.verdict.ok and not p.comparison
                          and urlsplit(p.url).hostname in group.hosts}
             if outstanding <= confirmed and not cfg.get("policy_invalid"):
                 del state[key]
@@ -685,6 +730,8 @@ def notify_site(site, cfg, timestamp, groups, pages):
     active, triggered, recovered = defaultdict(list), defaultdict(list), []
     for page in pages:
         verdict = page.result.verdict
+        if page.comparison in {"next_404_wp_200", "wp_unconfirmed"}:
+            continue  # No alert and no false recovery when versions differ.
         url, label = page.url, display_url(page.url)
         page_id = case_id(url)
         # Do not call an old route healthy when its contract has disappeared.
@@ -712,7 +759,8 @@ def notify_site(site, cfg, timestamp, groups, pages):
         elif verdict.kind != "tls":
             key = _state_key(site, page_id, verdict.kind)
             repeat = register_error(state, key, timestamp, verdict.reason)
-            detail = f"{label} — {verdict.reason}"
+            version = "Next и WordPress" if page.comparison == "both_404" else page.result.facts.version
+            detail = f"{label} — {version}, {verdict.reason}"
             active[verdict.kind].append(detail)
             if repeat:
                 triggered[verdict.kind].append((detail, repeat))
@@ -747,8 +795,15 @@ def run_for_site(site, urls, cfg):
     ssl_results = []
     counts = Counter()
     unmapped = []
+    differences = unconfirmed = 0
     for page in pages:
         verdict = page.result.verdict
+        if page.comparison == "wp_unconfirmed":
+            unconfirmed += 1
+            logger.warning("WP_UNCONFIRMED url=%s", display_url(page.url))
+            continue
+        if page.comparison == "next_404_wp_200":
+            differences += 1
         if verdict.ok:
             continue
         kind = verdict.kind
@@ -777,11 +832,12 @@ def run_for_site(site, urls, cfg):
     failed = sum(counts.values())
     ssl_errors = sum(g.status == "tls" or bool(failures) for g, failures in ssl_results)
     missing_ssl = sum(g.status in {"skipped", "unavailable"} for g in groups)
-    summary = dict(num_pages=len(pages), num_ok=len(pages)-failed, num_failed=failed,
+    summary = dict(num_pages=len(pages), num_ok=len(pages)-failed-unconfirmed, num_failed=failed,
+                   next_404_wp_200=differences, wp_unconfirmed=unconfirmed,
                    ssl_invalid=bool(ssl_errors), ssl_errors=ssl_errors, ssl_missing=missing_ssl,
                    error_counts=dict(counts))
-    logger.info("RESULT site=%s checked=%d ok=%d failed=%d ssl=%d ssl_missing=%d",
-                site, len(pages), summary["num_ok"], failed, ssl_errors, missing_ssl)
+    logger.info("RESULT site=%s checked=%d ok=%d failed=%d next_404_wp_200=%d wp_unconfirmed=%d ssl=%d ssl_missing=%d",
+                site, len(pages), summary["num_ok"], failed, differences, unconfirmed, ssl_errors, missing_ssl)
     return summary
 
 
@@ -794,6 +850,7 @@ def update_stats(cfg, total, success, incomplete):
     entry = data.setdefault(day, {})
     increments = {"runs": 1, "success": int(success), "failure": int(not success),
                   "total_pages": total["num_pages"], "failed_pages": total["num_failed"],
+                  "next_404_wp_200": total["next_404_wp_200"], "wp_unconfirmed": total["wp_unconfirmed"],
                   "ssl_issues_sites": total["ssl_sites"], "ssl_issues_groups": total["ssl_errors"],
                   "incomplete_runs": int(incomplete), "redirect_errors": total["redirect"],
                   "unconfirmed_routes": total["rule_issues"], "ssl_unchecked": total["ssl_missing"]}
@@ -849,7 +906,7 @@ def main():
     for site, site_urls in groups.items():
         try:
             result = run_for_site(site, site_urls, cfg)
-            for name in ("num_pages", "num_ok", "num_failed", "ssl_errors", "ssl_missing"):
+            for name in ("num_pages", "num_ok", "num_failed", "next_404_wp_200", "wp_unconfirmed", "ssl_errors", "ssl_missing"):
                 total[name] += result[name]
             total["ssl_sites"] += int(result["ssl_invalid"])
             total.update(result["error_counts"])
@@ -858,19 +915,20 @@ def main():
 
     total["rule_issues"] += cfg.get("lost_routes", 0)
     incomplete = bool(not urls or total["num_pages"] != len(urls) or total["ssl_missing"]
-                      or total["rule_issues"] or cfg.get("report_error"))
+                      or total["wp_unconfirmed"] or total["rule_issues"] or cfg.get("report_error"))
     success = not (incomplete or total["num_failed"] or total["ssl_sites"])
     logger.info(
         "RUN SUMMARY checked=%d ok=%d failed=%d 404=%d 5xx=%d timeout=%d network=%d "
         "proxy=%d content=%d other=%d ssl_sites=%d tls=%d redirect=%d expected=%d "
-        "ssl_unchecked=%d unconfirmed_routes=%d incomplete=%s success=%s",
+        "ssl_unchecked=%d unconfirmed_routes=%d next_404_wp_200=%d wp_unconfirmed=%d incomplete=%s success=%s",
         total["num_pages"], total["num_ok"], total["num_failed"], total["404"], total["5xx"],
         total["timeout"], total["network"], total["proxy"], total["content"], total["other"],
         total["ssl_sites"], total["tls"], total["redirect"], len(urls), total["ssl_missing"],
-        total["rule_issues"], incomplete, success)
+        total["rule_issues"], total["next_404_wp_200"], total["wp_unconfirmed"], incomplete, success)
     if cfg.get("results_file"):
         record(cfg, "summary", {"expected": len(urls), "checked": total["num_pages"],
                                 "ok": total["num_ok"], "failed": total["num_failed"],
+                                "next_404_wp_200": total["next_404_wp_200"], "wp_unconfirmed": total["wp_unconfirmed"],
                                 "ssl_errors": total["ssl_errors"], "ssl_missing": total["ssl_missing"],
                                 "unconfirmed_routes": total["rule_issues"],
                                 "success": success, "incomplete": incomplete})
@@ -884,10 +942,15 @@ def main():
     return success
 
 
+def cli():
+    # Finish reporting and persisting run state before returning the result to Jenkins.
+    return 0 if main() else 1
+
+
 if __name__ == "__main__":
     os.makedirs(LOGS_DIR, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
         handlers=[logging.FileHandler(os.path.join(LOGS_DIR, "availability.log"), encoding="utf-8"),
                   logging.StreamHandler()])
-    main()
+    raise SystemExit(cli())

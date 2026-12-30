@@ -81,6 +81,8 @@ def send_report():
                 f"✅ Успешных: {success}\n"
                 f"❌ С ошибками: {failure}\n"
                 f"Ошибок страниц: {failed_pages}\n"
+                f"Next 404, WordPress 200: {stats.get('next_404_wp_200', 0)}\n"
+                f"WordPress не подтверждён: {stats.get('wp_unconfirmed', 0)}\n"
                 f"Сайтов с SSL-проблемами за прогоны: {ssl_issues}\n"
                 f"Ошибок редиректов: {stats.get('redirect_errors', 0)}\n"
                 f"Неполных прогонов: {stats.get('incomplete_runs', 0)}\n"

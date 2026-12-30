@@ -8,6 +8,7 @@ from unittest.mock import patch
 import requests
 
 import run_check as monitor
+from run_check import request_with_timing
 import send_report
 from landing_policy import Hop, ResponseFacts, RouteRule, evaluate, parse_rules
 
@@ -15,6 +16,14 @@ SITE = "example.org"
 A = "https://a.example.org/"
 B = "https://b.example.org/"
 TARGET = B + "landing?p=1"
+
+
+class CommandResult(unittest.TestCase):
+    def test_exit_code_tracks_completed_monitor_result(self):
+        for result, code in ((True, 0), (False, 1), (None, 1)):
+            with self.subTest(result=result), patch.object(monitor, "main", return_value=result) as run:
+                self.assertEqual(monitor.cli(), code)
+                run.assert_called_once_with()
 
 
 def facts(url=A, status=200, error=None, text="page", **kwargs):
@@ -134,6 +143,117 @@ class MonitorTests(unittest.TestCase):
     def proxies(self):
         self.cfg.update(proxies_enabled=True, proxy_urls=["proxy-one", "proxy-two"],
                         proxy_fallback_enabled=True, proxy_direct_percent=0)
+
+    def test_version_is_read_from_response_before_evaluation(self):
+        for body, headers, expected in [
+            ('<html><script src="/_next/static/main.js"></script>', {}, "Next"),
+            ('<html><img src="/wp-content/uploads/1.png"><script>self.__next_f=[]</script>', {}, "Next"),
+            ('<HTML><script id="__NEXT_DATA__">', {}, "Next"),
+            ('<html>missing', {"X-Powered-By": "Next.js"}, "Next"),
+            ('<html>missing', {"Vary": "RSC, Next-Router-State-Tree"}, "Next"),
+            ('<html>' + ' ' * 9000 + '/wp-includes/js', {}, "WordPress"),
+            ('<html>/wp-content/themes/', {}, "WordPress"),
+            ('<rss>/_next/static/</rss>', {}, "unknown"),
+            ('<html>404</html>', {}, "unknown"),
+        ]:
+            with self.subTest(expected=expected):
+                r = response(A, 404)
+                r._content = body.encode()
+                r.headers.update(headers)
+                self.assertEqual(monitor.detect_version(r.text, r.headers), expected)
+                with patch.object(requests, "get", return_value=r):
+                    # setUp mocks request_with_timing; use the imported transport here.
+                    self.assertEqual(request_with_timing(A, 1).version, expected)
+
+    def test_next_missing_all_domains_wp_200_no_alert_or_duplicate(self):
+        for url in (A + "new?city=1", "https://rtk-home.ru/anapa", "https://city.example.org/page"):
+            self.get.reset_mock()
+            self.get.side_effect = [facts(url, 404, version="Next"),
+                                    facts(url, 404, version="Next"),
+                                    facts(url, 200, version="WordPress")]
+            self.assertTrue(self.run_main([url]))
+            self.assertEqual([c.args[0] for c in self.get.call_args_list], [url] * 3)
+            self.assertTrue(all(c.kwargs["verify_ssl"] for c in self.get.call_args_list))
+            row = next(r for r in self.records() if r["stage"] == "page")
+            self.assertEqual(row["comparison"], "next_404_wp_200")
+            self.assertEqual(row["selected"], 2)
+            self.assertEqual([r["version"] for r in row["attempts"]], ["Next","Next","WordPress"])
+            summary = self.records()[-1]
+            self.assertEqual((summary["ok"],summary["failed"],summary["next_404_wp_200"]), (1,0,1))
+        self.assertEqual(self.stats()["next_404_wp_200"], 3)
+        self.tg.assert_not_called()
+        with patch.object(send_report, "STATS_FILE", self.cfg["stats_file"]), \
+                patch.object(send_report, "TIMEZONE", "UTC"), patch.object(send_report, "_send_message") as send:
+            send_report.send_report()
+            self.assertIn("Next 404, WordPress 200: 3", send.call_args.args[0])
+
+    def test_both_404_one_incident_no_false_recovery(self):
+        nxt = facts(A, 404, version="Next")
+        wp = facts(A, version="WordPress")
+        self.get.side_effect = [nxt, facts(A, 404, version="WordPress"), nxt, wp, wp]
+        self.assertFalse(self.run_main([A]))
+        self.tg.assert_called_once()
+        self.assertIn("Next и WordPress", self.tg.call_args.args[2])
+        self.assertEqual(self.records()[-1]["failed"], 1)
+        self.assertTrue(self.run_main([A]))
+        self.tg.assert_called_once()
+        self.assertTrue(self.run_main([A]))
+        self.assertEqual(self.tg.call_count, 2)
+        self.assertIn("восстановлен", self.tg.call_args.args[2])
+
+    def test_wp_unconfirmed_is_incomplete_and_does_not_close_incident(self):
+        self.get.return_value = facts(A, 404, version="WordPress")
+        self.assertFalse(self.run_main([A]))
+        self.get.reset_mock()
+        self.get.side_effect = [facts(A, 404, version="Next"), facts(A, version="Next"),
+                                facts(A), ResponseFacts(A, B, 200, 1, version="WordPress")] + [
+                                    facts(A, 404, version="Next")] * (monitor.WP_ATTEMPTS - 3)
+        self.assertFalse(self.run_main([A]))
+        self.assertEqual(self.get.call_count, monitor.WP_ATTEMPTS + 1)
+        self.tg.assert_called_once()
+        summary = self.records()[-1]
+        self.assertTrue(summary["incomplete"])
+        self.assertEqual((summary["ok"],summary["failed"],summary["wp_unconfirmed"]), (0,0,1))
+        self.assertEqual(self.stats()["wp_unconfirmed"], 1)
+
+    def test_wp_confirmation_does_not_hide_transport_or_content_failure(self):
+        for reply, expected in [
+            (facts(A, 503, version="WordPress"), "http_5xx"),
+            (facts(A, 200, version="WordPress", text="Fatal error"), "content_error"),
+            (facts(A, None, "timeout"), "timeout"),
+            (facts(A, 200, verified=False), "tls"),
+        ]:
+            self.get.side_effect = [facts(A, 404, version="Next"), reply]
+            page = monitor.check_page(A, SITE, self.cfg)
+            self.assertEqual(page.result.verdict.kind, expected)
+            self.assertEqual(len(page.attempts), 2)
+
+    def test_only_next_404_needs_comparison_and_route_contract_stays_strict(self):
+        for reply in (facts(A, 404), facts(A, 404, version="WordPress"),
+                      facts(A, 500, version="Next"), facts(A, 200, version="Next"),
+                      ResponseFacts(A, B, 404, 1, version="Next")):
+            self.get.side_effect = [reply]
+            self.assertEqual(len(monitor.check_page(A, SITE, self.cfg).attempts), 1)
+        self.cfg["routes"] = {A: RouteRule(301, TARGET)}
+        self.get.side_effect = [facts(A, 404, version="Next")]
+        self.assertEqual(monitor.check_page(A, SITE, self.cfg).result.verdict.kind, "http_404")
+
+    def test_proxy_order_does_not_mask_wordpress_404(self):
+        self.proxies()
+        for code in (200, 404):
+            self.get.side_effect = [facts(A, 404, version="WordPress"), facts(A, code, version="Next")]
+            page = monitor.check_page(A, SITE, self.cfg)
+            self.assertEqual(page.result.verdict.kind, "http_404")
+        self.get.side_effect = [facts(A, None, "PROXY_ERROR"), facts(A, 404, version="Next"),
+                                facts(A, version="WordPress")]
+        page = monitor.check_page(A, SITE, self.cfg)
+        self.assertEqual([a.path for a in page.attempts], ["proxy-1", "proxy-2", "proxy-2"])
+        self.assertEqual(page.comparison, "next_404_wp_200")
+
+    def test_same_page_allows_https_and_trailing_slash_only(self):
+        self.assertTrue(monitor.same_page("http://a.example.org/city", A+"city/"))
+        for changed in ("http://a.example.org/city", B+"city", A+"other", A+"city?other=1"):
+            self.assertFalse(monitor.same_page(A+"city", changed))
 
     def test_mass_tls_and_recovery(self):
         self.ssl.return_value = (False, "SSL_CERT_ERROR: expired")
@@ -408,6 +528,38 @@ class MonitorTests(unittest.TestCase):
 
 
 class RequestsIntegrationTests(unittest.TestCase):
+    def test_next_cookie_is_not_sent_to_wordpress_confirmation(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Cookie")))
+                self.send_response(404 if len(seen) == 1 else 200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Set-Cookie", "variant=next; Path=/")
+                self.end_headers()
+                self.wfile.write(b"<html>/_next/static/" if len(seen) == 1 else b"<html>/wp-content/")
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            path = "/city?region=1"
+            url = f"http://127.0.0.1:{server.server_port}{path}"
+            try:
+                with patch.dict(monitor.os.environ, {"NO_PROXY": "127.0.0.1"}):
+                    page = monitor.check_page(url, "127.0.0.1", {"timeout_seconds": 2})
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(seen, [(path, None), (path, None)])
+        self.assertEqual(page.comparison, "next_404_wp_200")
+
     def test_real_requests_redirects_without_external_connections(self):
         # Leave requests' redirect machinery intact. Only replace the transport.
         def local_send(request, **options):

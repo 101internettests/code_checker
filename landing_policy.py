@@ -6,6 +6,23 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 
+def detect_version(body: str, headers=None) -> str:
+    """Classify the document that was actually returned, never the domain."""
+    headers = headers or {}
+    html = body[:65536].lstrip("\ufeff \t\r\n").lower()
+    if not (html.startswith(("<!doctype html", "<html")) or
+            "text/html" in headers.get("Content-Type", "").lower()):
+        return "unknown"
+    # Next can use images from the WordPress media library.
+    if (headers.get("X-Powered-By", "").lower() == "next.js"
+            or "next-router-state-tree" in headers.get("Vary", "").lower()
+            or any(key in html for key in ("/_next/static/", "__next_data__", "self.__next_f"))):
+        return "Next"
+    if "/wp-includes/" in html or "/wp-content/" in html:
+        return "WordPress"
+    return "unknown"
+
+
 @dataclass(frozen=True)
 class Hop:
     code: int
@@ -23,6 +40,7 @@ class ResponseFacts:
     snippet: Optional[str] = None
     history: tuple[Hop, ...] = ()
     verified: bool = True
+    version: str = "unknown"
 
 
 @dataclass(frozen=True)
